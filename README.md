@@ -1,0 +1,146 @@
+# PhanthyWork · Agent2API 插件
+
+把 `code.phanthy.com` 接进 [Agent2API](https://github.com/aimod-cc/Agent2API)。Rust → `wasm32-unknown-unknown`，单文件约 510 KB，纯 HTTP，不需要本机回环或 sidecar 进程。
+
+当前版本：**0.1.0**（`pack.json` / `Cargo.toml` 同步，独立仓库全新起版）。
+
+## 安装
+
+1. 导入 `agent2api-wasm-phanthy-0.1.0-wasm32-unknown-unknown.zip`（Releases 发布后为同名资产），在 Agent2API「插件」里导入；
+2. 或本地构建后导入 `dist/agent2api-wasm-phanthy-0.1.0-wasm32-unknown-unknown.zip`。
+
+包内结构：`pack.json`、`wasm.json`、`phanthy.wasm`、`assets/logo.png`、`README.md`、`LICENSE`。
+
+## 自定义源（可选）
+
+在 Agent2API「插件 → 插件设置 → 插件源」里填入：
+
+```
+https://gitee.com/agentmax/agent2api-plugin-source/raw/master/catalog.json
+```
+
+该源已收录本插件（`agent2api-wasm-phanthy`，附 size 与 sha256；源内版本可能略滞后于最新 Release）。不订阅源也可以直接用 `1720609125/phanthywork-agent2api`（GitHub）或 `agentmax/phanthywork-agent2api`（Gitee）走「从仓库安装插件」。
+
+## 功能
+
+| 能力 | 说明 |
+|---|---|
+| 网页登录 | 官方授权页 + PKCE（S256），把**地址栏整条回跳网址**粘回来即可；不声明 `login.managed` / `login.loopback`，云端网关、远程面板同样可用 |
+| 手动凭据 | 粘贴 `refresh_token` 或整个 `credentials.json` 内容 |
+| 对话 | 纯 PhanthyWork 2.56.1 桌面画像：`POST /v1/messages?beta=true`，Claude Code 2.1.346 内核 UA/请求头/请求体 + `desktop-inference-v2` 证明；401 刷新一次；同一会话复用 `x-claude-code-session-id`（24h TTL），新会话换新 |
+| 伴随上报 | 对话结束后按桌面行为 best-effort 上报：`/api/oauth/usage/requests`（真实响应头 `request-id`）、`/api/phanthy_code/task_quality`（`submitted` / `request_observed`（真实 requestId 与模型）/ `execution_completed`）、`/api/phanthy_code/response_feedback` |
+| 模型目录 | `GET /api/phanthy_code/models`，`phanthy/` 前缀原样保留 |
+| 额度 | 钱包积分 + 套餐/奖励拆分 + 用量窗口，输出宿主认识的 `available` / `totalLeft` / `planLeft` / `bonusLeft`、`windows[]`、`credits[]`、`quotaSources[]` |
+| 限制器 | `quotaSources` 提供账号余额与各时间窗（`5h` 滚动、`daily`、`weekly`、`monthly`）读数，宿主可直接配条件 |
+| 每日签到 | 先查账单判断今天是否已领 → `daily:<installationId>:<server_date>` 幂等领取 → 用前后账单差核对积分；`409` 视为已完成 |
+| 续期 | `refresh_token` 单飞 + 锁，提前 60s；不轮换时沿用旧值 |
+
+### 额度卡片怎么分
+
+- **2 条额度条**：`积分余额`（`3281 / 3300`）和 `体验版套餐`（`2981 / 3000`，已用 19，按月重置）。
+- **2 张积分包**：体验版套餐、每日登录奖励（`300 / 300`，按到期时间显示）。
+- `five_hour` / `seven_day` / `current_plan` 指向同一订阅池时按读数去重，只保留一条套餐条；如果上游真的给出独立 5 小时额度，才保留第三条。
+- 每日登录奖励是到期积分包，不塞进 `windows[]`，避免把“到期”显示成“重置”；它只在 `credits[]` 里出现。
+
+数值全部来自 `/api/work/rewards` 的 `wallet` 与 `sourceSummaries`，插件只做字段映射和去重，没有写死余额。
+
+## 客户端画像（纯桌面化）
+
+全部请求按 PhanthyWork 桌面端画像发送，不保留 PCL 启动器身份或混合开关：
+
+| 请求 | 使用身份 |
+|---|---|
+| `POST /oauth/token` 换票、资料、模型目录、额度/钱包读 | PhanthyWork sidecar：`user-agent: Bun/1.3.14`、`accept: application/json`，无 PCL 四件套、无指纹头 |
+| 注册前查 `accountScope` 的 profile | 同上 sidecar `Bun/1.3.14` |
+| `desktop-installations/register`、`activities/summary`、签到 GET/POST | sidecar `Bun/1.3.14`，版本 `2.56.1`，并带 `v1` 六段签名 |
+| 对话 `/v1/messages?beta=true` | Claude Code 2.1.346 内核画像：`claude-cli/2.1.346 (external, sdk-cli)` + `anthropic-beta` 8 项 + `x-stainless-*`（timeout 120）+ `desktop-inference-v2` 证明 |
+| 伴随上报 | sidecar `Bun/1.3.14`：`usage/requests`、`task_quality`、`response_feedback` |
+
+对话请求体按抓包补齐：`max_tokens: 32000`、`thinking: {"type":"adaptive","display":"updates"}`、`context_management`（`clear_thinking_20251015`，`keep: "all"`）、`output_config: {"effort":"high"}`，以及 `metadata.user_id`（稳定 64 位 hex `device_id`、空 `account_uuid`、当前会话 `session_id`）。
+
+`desktop-inference-v2` 的 canonical 仍为十二段，path 固定 `/v1/messages`（不含 `?beta=true`）；proof 用注册设备的 `inferenceSk` 签名。
+
+会话 ID 复用：同一对话多轮请求固定同一个 `x-claude-code-session-id`，新对话重新生成；不发送 `x-phanthy-session` / `x-phanthy-request` / `x-phanthy-client`。会话键优先取宿主传入的 `session`，没有时用首条 system/developer + 首条 user 消息哈希兜底；保存在宿主 conversation 状态（schema=1，24h TTL）。
+
+伴随上报（每轮对话流结束后 best-effort，失败不影响对话）：
+
+1. 从 `/v1/messages` 响应头读取 `request-id`（缺失时回退 `x-request-id`），`POST /api/oauth/usage/requests` 上报 `{"requestIds":[...]}`；
+2. `POST /api/phanthy_code/task_quality` 上报 `schemaVersion:1`、`ruleset:desktop-session-v1`、`product:phanthy_work`、`clientVersion:2.56.1`、`clientPlatform:<platform>-<arch>`、`installationId`、`ownerKey`、`collectionGaps:0`，事件包含 `submitted`、`request_observed`（真实 `requestId` 与响应模型）、`execution_completed`；
+3. `GET /api/phanthy_code/response_feedback?sessionId=...&installationId=...` 拉取反馈。
+
+## 登录方式
+
+1. **网页登录**：打开官方授权页，把完整回跳网址粘回来（不能只贴 `code#state`）。
+2. **手动填写凭据**：粘贴 `refresh_token` 或整个 `credentials.json`。
+
+登录入口只保留这两种，不再提供「导入凭据文件」方式。
+
+## 登录：为什么必须粘整条网址
+
+Agent2API 宿主在把回调交给插件**之前**就会校验（`plugin_host/wasm/host.rs`）：
+
+```rust
+let url = Url::parse(raw).or_else(|_| Url::parse(&format!("http://127.0.0.1{}", raw)))?;
+let states: Vec<_> = url.query_pairs().filter(|(k, _)| k == "state").collect();
+if !(states.len() == 1 && states[0] == flow) { return Err("登录回调不属于当前流程"); }
+```
+
+`query_pairs()` 只读 `?query`，读不到 `#fragment`。所以页面上的 `code#state` 一定会被判“不属于当前流程”；正确做法是复制浏览器地址栏里
+
+```
+https://code.phanthy.com/oauth/code/success?code=...&state=login_...
+```
+
+整条粘贴。插件把宿主下发的 `flow` 直接当作 OAuth `state`，Phanthy 原样回显，宿主校验才能通过。
+
+## 构建
+
+```powershell
+cargo build --target wasm32-unknown-unknown --release
+pwsh -File build.ps1 -Package
+# dist/agent2api-wasm-phanthy-0.1.0.zip
+# dist/agent2api-wasm-phanthy-0.1.0-wasm32-unknown-unknown.zip（社区收录命名）
+# dist/...zip.sha256
+```
+
+`Cargo.toml` 固定 SDK 提交 `06f39dd8b81ffddc7bb4892c68c6e7eda00cdd4e`，避免 `main` 漂移。本地联调可临时改成 `path = ".../Agent2Providers/wasm/sdk"`。
+
+## 测试
+
+```powershell
+node tests/host.mjs target/wasm32-unknown-unknown/release/agent2api_wasm_phanthy.wasm
+node tests/e2e.mjs  target/wasm32-unknown-unknown/release/agent2api_wasm_phanthy.wasm
+```
+
+`tests/mock-server.mjs` 会真的验签：
+
+- `v1` 六段：方法、路径、时间戳、nonce、body 的 sha256、幂等键；
+- `desktop-device-v1` 七段：accountScope、installationId、identity 公钥、推理公钥、时间戳、nonce；
+- 桌面对话画像与 `desktop-inference-v2` 十二段证明：校验无 PCL 四件套/无 `x-request-id`、`/v1/messages?beta=true`、UA/`anthropic-beta`/`x-stainless-*`/请求体桌面参数/metadata；
+- 伴随上报一致性：`usage/requests` 的 requestId、`task_quality` 的 requestId/模型/会话/id 字段及 `response_feedback` 查询参数，必须与 mock 记录的真实对话一一对应。
+
+canonical 拼错、body 二次序列化、请求画像串味或伴随事件对不上都会让 mock 直接失败。
+
+## 协议要点
+
+- 对话统一走 `POST /v1/messages?beta=true` + Claude Code 2.1.346 请求画像 + `x-phanthy-desktop-session` / `x-phanthy-proof-*`；证明用 `inferenceSk` 签 `desktop-inference-v2` 十二段 canonical（path `/v1/messages`）；
+- 数据面、注册/签到、伴随接口统一使用 sidecar `Bun/1.3.14`；设备注册版本 `2.56.1`，请求头只保留桌面端画像；
+- `installationId = "di_" + b64url(sha256(SPKI_DER[12:]))`，只由 identity 公钥派生；
+- 设备注册 canonical 与 `x-desktop-timestamp` / `x-desktop-nonce` 同源；
+- 409 `desktop_installation_conflict` 保留原状态码，不包装成 403。
+
+## 已知限制与风险
+
+- 平台字段按运行平台生成：Windows `win32`、Linux `linux`、macOS `darwin`，设备档案只保留稳定平台/架构信息，不上传额外指纹；
+- 插件没有常驻进程：`task_quality` 按每轮对话事件批次上报，不做桌面端 30 秒空 batch 心跳；`rewards` 仅在查询额度时读取，不做 5 秒轮询；启动埋点 `product_events` 未模拟；
+- 409 是账号级终态，需在官方桌面端解绑，插件不绕过；
+- 上游没有按模型的额度，限制器条件只能落到账号级；
+- 非官方客户端：把个人订阅额度转成对外 API 可能违反服务条款，存在风控与封禁风险，请勿用于重要账号。
+
+## Agent2API 社区收录
+
+仓库根目录含 `pack.json`（`protocol: 1`）与 `wasm.json`（`abi: 1`，origins 仅 `https://code.phanthy.com`），Release 资产按 `{id}-{version}-wasm32-unknown-unknown.zip` 命名，仓库 Topic 为 `agent2api-plugin`，符合官方「GitHub 打标签自动收录」规则。
+
+## 许可
+
+MIT。协议事实来自公开文档与逆向结果，代码为本仓库独立实现。

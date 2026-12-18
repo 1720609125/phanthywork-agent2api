@@ -1,0 +1,328 @@
+// 端到端：真实 wasm + 本地 mock 上游（校验签名），覆盖模型、签到、额度、流式对话。
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import crypto from "node:crypto";
+import { spawn, execFileSync } from "node:child_process";
+
+const WASM = process.argv[2] || "target/wasm32-unknown-unknown/release/agent2api_wasm_phanthy.wasm";
+const PORT = 8899;
+const BASE = `http://127.0.0.1:${PORT}`;
+
+const mock = spawn(process.execPath, ["tests/mock-server.mjs", String(PORT)], { stdio: ["ignore", "pipe", "inherit"] });
+await new Promise((resolve) => mock.stdout.on("data", (chunk) => String(chunk).includes("mock upstream") && resolve()));
+
+function curl({ method, url, headers, body }) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "a2a-http-"));
+  const headerFile = path.join(dir, "h.txt");
+  const bodyFile = path.join(dir, "b.bin");
+  const inputFile = path.join(dir, "in.bin");
+  if (body) fs.writeFileSync(inputFile, Buffer.from(body, "base64"));
+  const args = ["-sS", "-D", headerFile, "-o", bodyFile, "-X", method, "--max-time", "25", "-H", "Expect:", url];
+  for (const [name, value] of Object.entries(headers || {})) args.push("-H", `${name}: ${value}`);
+  if (body) args.push("--data-binary", `@${inputFile}`);
+  execFileSync("curl.exe", args, { stdio: ["ignore", "ignore", "pipe"] });
+  const rawHeaders = fs.readFileSync(headerFile, "utf8").split(/\r?\n/).filter(Boolean);
+  const status = Number((rawHeaders[0].match(/\s(\d{3})\s/) || [])[1] || 0);
+  const headersOut = {};
+  for (const line of rawHeaders.slice(1)) {
+    const index = line.indexOf(":");
+    if (index > 0) headersOut[line.slice(0, index).trim().toLowerCase()] = line.slice(index + 1).trim();
+  }
+  const data = fs.readFileSync(bodyFile);
+  fs.rmSync(dir, { recursive: true, force: true });
+  return { status, headers: headersOut, data };
+}
+
+class Host {
+  constructor(account) {
+    this.state = { account, stream: [], handles: new Map(), next: 1, kv: {} };
+    this.requests = [];
+    this.memory = null;
+    this.instance = null;
+    const imports = {
+      agent2api: {
+        call: (ptr, len) => {
+          const request = JSON.parse(this.read(ptr, len));
+          this.requests.push(request);
+          const reply = this.dispatch(request);
+          const bytes = Buffer.from(JSON.stringify(reply));
+          const out = this.instance.exports.a2a_alloc(bytes.length);
+          new Uint8Array(this.memory.buffer, out, bytes.length).set(bytes);
+          this.reply = { ptr: out, len: bytes.length };
+          return bytes.length;
+        },
+        read: (ptr, cap) => {
+          const bytes = new Uint8Array(this.memory.buffer, this.reply.ptr, this.reply.len);
+          new Uint8Array(this.memory.buffer, ptr, Math.min(cap, bytes.length)).set(bytes);
+          return bytes.length;
+        },
+      },
+    };
+    this.instance = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(WASM)), imports);
+    this.memory = this.instance.exports.memory;
+  }
+
+  read(ptr, len) {
+    return Buffer.from(new Uint8Array(this.memory.buffer, ptr, len)).toString("utf8");
+  }
+
+  dispatch({ method, params }) {
+    switch (method) {
+      case "clock.now": return { result: Date.now() };
+      case "random.bytes": return { result: crypto.randomBytes(params.length).toString("base64") };
+      case "runtime.platform": return { result: "win" };
+      case "runtime.architecture": return { result: "x86_64" };
+      case "lock.acquire": return { result: "lock" };
+      case "lock.release": return { result: true };
+      case "state.get": {
+        const key = `${params.scope}:${params.conversation || params.session || ""}:${params.key}`;
+        const entry = this.state.kv[key];
+        return {
+          result: {
+            revision: entry?.revision ?? 0,
+            schema: params.schema,
+            value: entry?.value ?? null,
+            compatible: !entry || entry.schema === params.schema,
+          },
+        };
+      }
+      case "state.compare_exchange": {
+        const key = `${params.scope}:${params.conversation || params.session || ""}:${params.key}`;
+        const current = this.state.kv[key] ?? { revision: 0, value: null };
+        if (current.revision !== params.revision) return { result: { updated: false } };
+        this.state.kv[key] = { revision: current.revision + 1, schema: params.schema, value: params.value };
+        return { result: { updated: true } };
+      }
+      case "account.get": return this.state.account ? { result: this.state.account } : { error: { message: "no account" } };
+      case "account.update":
+        this.state.account = { secret: params.secret, public: params.public };
+        return { result: { updated: true } };
+      case "catalog.get": return { result: this.state.catalog || { models: [], meta: { remote: false } } };
+      case "stream.head":
+        this.state.stream.push({ kind: "head", status: params.status });
+        return { result: true };
+      case "stream.event":
+        this.state.stream.push({ kind: "event", data: params });
+        return { result: true };
+      case "stream.chunk":
+        this.state.sse = (this.state.sse || "") + Buffer.from(params.data, "base64").toString("utf8");
+        return { result: true };
+      case "protocol.request": {
+        const source = params.body || {};
+        const messages = Array.isArray(source.messages) ? source.messages : [];
+        const system = messages.filter((m) => m.role === "system").map((m) => m.content).join("\n");
+        const converted = {
+          model: params.model,
+          max_tokens: source.max_tokens || 8192,
+          messages: messages.filter((m) => m.role !== "system").map((m) => ({ role: m.role, content: m.content })),
+          stream: true,
+        };
+        if (system) converted.system = system;
+        return { result: converted };
+      }
+      case "http.open": {
+        const response = curl(params);
+        if (process.env.DEBUG_HTTP) {
+          console.log("  http", params.method, params.url, "->", response.status, response.data.toString("utf8").slice(0, 200));
+        }
+        const id = String(this.state.next++);
+        this.state.handles.set(id, { data: response.data, served: false });
+        return { result: { id, status: response.status, headers: response.headers } };
+      }
+      case "http.read": {
+        const entry = this.state.handles.get(String(params.id));
+        if (!entry || entry.served) {
+          this.state.handles.delete(String(params.id));
+          return { result: { done: true } };
+        }
+        entry.served = true;
+        return { result: { data: entry.data.toString("base64"), done: false } };
+      }
+      case "http.close": return { result: true };
+      default: return { result: null };
+    }
+  }
+
+  call(method, params = {}) {
+    const payload = Buffer.from(JSON.stringify({ method, params }));
+    const ptr = this.instance.exports.a2a_alloc(payload.length);
+    new Uint8Array(this.memory.buffer, ptr, payload.length).set(payload);
+    const packed = this.instance.exports.a2a_call(ptr, payload.length);
+    const length = Number(packed >> 32n);
+    const outPtr = Number(packed & 0xffffffffn);
+    const reply = JSON.parse(this.read(outPtr, length));
+    if (method === "models.refresh" && Array.isArray(reply.result?.models)) {
+      this.state.catalog = reply.result;
+    }
+    return reply;
+  }
+}
+
+let failures = 0;
+const check = (name, ok, detail = "") => {
+  if (ok) console.log(`  ok  ${name}`);
+  else { failures += 1; console.log(`  FAIL ${name} ${detail}`); }
+};
+
+const account = {
+  secret: {
+    accessToken: "at_test_123",
+    refreshToken: "rt_test_456",
+    expiresAt: 0,
+    baseUrl: BASE,
+    accountId: "acct-1",
+    device: {},
+  },
+  public: {},
+};
+const host = new Host(account);
+
+console.log("== models.refresh");
+{
+  const reply = host.call("models.refresh");
+  check("目录返回 3 个模型", reply.result?.count === 3, JSON.stringify(reply).slice(0, 160));
+  const cached = host.call("models.list");
+  check("缓存可读", cached.result?.models?.length === 3);
+}
+
+console.log("== checkin.info / claim");
+{
+  const info = host.call("checkin.info");
+  check("未签到", info.result?.claimed === false, JSON.stringify(info).slice(0, 160));
+  const first = host.call("checkin.claim");
+  check("首签 claimed", first.result?.outcome === "claimed", JSON.stringify(first.result));
+  check("积分按账单差核对为 12", first.result?.credit === 12, String(first.result?.credit));
+  const second = host.call("checkin.claim");
+  check("重复签到 done", second.result?.outcome === "done", JSON.stringify(second.result));
+}
+
+console.log("== usage.query");
+{
+  const reply = host.call("usage.query");
+  const usage = reply.result || {};
+  if (process.env.DUMP_USAGE === "1") console.log(JSON.stringify(usage, null, 2));
+  check("套餐 Pro", usage.plan === "Pro", JSON.stringify(usage.plan));
+  check("余额 3281（available）", usage.available === 3281, String(usage.available));
+  check("套餐/奖励拆分 2981 + 300", usage.planLeft === 2981 && usage.bonusLeft === 300, JSON.stringify({ planLeft: usage.planLeft, bonusLeft: usage.bonusLeft }));
+  check("单位是积分", usage.unit === "积分", String(usage.unit));
+  const balance = (usage.windows || []).find((row) => row.key === "balance");
+  check("余额窗口", balance?.remaining === 3281 && balance?.limit === 3300, JSON.stringify(balance));
+  const plan = (usage.windows || []).find((row) => row.window === "5h");
+  check("窗口映射 utilized=12 → 88%", plan?.remainingPercent === 88, JSON.stringify(plan));
+  const monthly = (usage.windows || []).find((row) => row.window === "monthly");
+  check("utilization=1 且 remaining=2981/3000 → 99%", monthly?.remainingPercent === 99, JSON.stringify(monthly));
+  const credits = usage.credits || [];
+  const subscription = credits.find((row) => row.name === "Pro");
+  const campaign = credits.find((row) => row.name === "每日登录奖励");
+  check("体验版套餐卡片", subscription?.remain === 2981 && subscription?.total === 3000 && subscription?.used === 19 && subscription?.rolling === true, JSON.stringify(subscription));
+  check("每日登录奖励卡片", campaign?.remain === 300 && campaign?.total === 300 && campaign?.used === 0, JSON.stringify(campaign));
+  check("套餐卡片带重置时间", typeof usage.subscription?.resetDate === "string" && usage.subscription.resetDate.includes("2027-01-14"), JSON.stringify(usage.subscription));
+  check("限制器来源含 account", (usage.quotaSources || []).some((row) => row.id === "account"), JSON.stringify(usage.quotaSources));
+  const account = (usage.quotaSources || []).find((row) => row.id === "account");
+  check("账户来源带 remainingPercent", Math.abs((account?.remainingPercent ?? 0) - 3281 / 3300 * 100) < 1e-9, JSON.stringify(account));
+  check("限制器来源含窗口", (usage.quotaSources || []).some((row) => String(row.id).startsWith("window:")), JSON.stringify(usage.quotaSources));
+}
+
+console.log("== auth.methods");
+{
+  const reply = host.call("admin.action", { action: "auth.methods", payload: { locale: "zh-CN" } });
+  const methods = reply.result?.methods || [];
+  check("只保留两种登录方式", methods.length === 2, JSON.stringify(methods.map((method) => method.label)));
+  check("没有凭据文件登录入口", !methods.some((method) => method.file), JSON.stringify(methods));
+  check("网页登录在前", methods[0]?.type === "oauth", JSON.stringify(methods[0]));
+  check("手动凭据在后", methods[1]?.type === "api" && methods[1]?.prompts?.[0]?.key === "refreshToken", JSON.stringify(methods[1]));
+}
+
+console.log("== conversation（/v1/messages 流式 + 会话复用）");
+{
+  if (process.env.DEBUG_ACCOUNT) {
+    console.log("  account:", JSON.stringify({ ...host.state.account.secret, device: "..." }).slice(0, 300), Date.now());
+  }
+  const ask = (session, content) => {
+    host.state.sse = "";
+    const params = { body: { model: "phanthy/claude-sonnet-4.5", messages: [{ role: "user", content }] } };
+    if (session) params.session = session;
+    return host.call("conversation", params);
+  };
+  const reply = ask("conv-e2e-a", "你好");
+  check("调用成功", !reply.error, JSON.stringify(reply).slice(0, 200));
+  const raw = host.state.sse || "";
+  const frames = raw.split("\n\n").filter((part) => part.startsWith("data: ")).map((part) => part.slice(6));
+  const events = frames.filter((frame) => frame !== "[DONE]").map((frame) => JSON.parse(frame));
+  const text = events.map((event) => event?.choices?.[0]?.delta?.content || "").join("");
+  check("正文拼接完整", text.includes("你好") && text.includes("，世界"), text);
+  const finish = events.find((event) => event?.choices?.[0]?.finish_reason);
+  check("finish_reason=stop", finish?.choices?.[0]?.finish_reason === "stop", JSON.stringify(finish));
+  const usage = events.find((event) => event?.usage);
+  check("usage 合计 26", usage?.usage?.total_tokens === 26, JSON.stringify(usage?.usage));
+  check("发送 [DONE]", frames.includes("[DONE]"));
+
+  const second = ask("conv-e2e-a", "继续");
+  check("同会话第二轮成功", !second.error, JSON.stringify(second).slice(0, 200));
+  const other = ask("conv-e2e-b", "你好");
+  check("不同会话成功", !other.error, JSON.stringify(other).slice(0, 200));
+  const fallback1 = ask("", "无会话兜底");
+  check("无 session 兜底首轮成功", !fallback1.error, JSON.stringify(fallback1).slice(0, 200));
+  const fallback2 = ask("", "无会话兜底");
+  check("无 session 兜底次轮成功", !fallback2.error, JSON.stringify(fallback2).slice(0, 200));
+}
+
+console.log("== mock 侧校验");
+{
+  const response = curl({ method: "GET", url: `${BASE}/__state`, headers: {} });
+  const state = JSON.parse(response.data.toString("utf8"));
+  check("签名失败数为 0", state.failures.length === 0, JSON.stringify(state.failures));
+  check("没有出现 PCL 请求头", state.pclHeadersSeen.length === 0, JSON.stringify(state.pclHeadersSeen));
+  check("v1 签名至少校验 2 次", state.v1Checked >= 2, String(state.v1Checked));
+  check("desktop-inference-v2 证明校验 5 次", state.proofChecked === 5, String(state.proofChecked));
+  check("桌面对话画像校验 5 次", state.desktopChatChecked === 5, String(state.desktopChatChecked));
+  const calls = state.chatCalls || [];
+  check("chatCalls 记录 5 次", calls.length === 5, JSON.stringify(calls));
+  if (calls.length === 5) {
+    check("同会话复用 x-claude-code-session-id", calls[0].claude === calls[1].claude, JSON.stringify([calls[0], calls[1]]));
+    check("不同会话换新 session", calls[2].claude !== calls[0].claude, JSON.stringify([calls[0], calls[2]]));
+    check("无 session 按首条消息复用", calls[3].claude === calls[4].claude && calls[3].claude !== calls[0].claude, JSON.stringify([calls[0], calls[3], calls[4]]));
+    check("每次请求都有独立 request-id", new Set(calls.map((call) => call.requestId)).size === 5, JSON.stringify(calls.map((call) => call.requestId)));
+    check("对话 URL 均带 ?beta=true", calls.every((call) => call.query === "?beta=true"), JSON.stringify(calls.map((call) => call.query)));
+    check("metadata.device_id 跨请求稳定", new Set(calls.map((call) => call.metadataDeviceId)).size === 1, JSON.stringify(calls.map((call) => call.metadataDeviceId)));
+    check("usage/requests 报告了所有 request-id", calls.every((call) => state.usageReported.includes(call.requestId)), JSON.stringify(state.usageReported));
+  }
+  check("usage/requests 上报 5 次", state.usageRequestsChecked === 5, String(state.usageRequestsChecked));
+  check("task_quality 上报 5 次", state.taskQualityChecked === 5, String(state.taskQualityChecked));
+  const batches = state.taskQualityBatches || [];
+  check(
+    "task_quality 每批含 submitted/request_observed/execution_completed",
+    batches.length === 5 && batches.every((batch) => {
+      const types = new Set((batch.events || []).map((event) => event.type));
+      return types.has("submitted") && types.has("request_observed") && types.has("execution_completed");
+    }),
+    JSON.stringify(batches.map((batch) => (batch.events || []).map((event) => event.type))),
+  );
+  check("task_quality 每个 batch 只有一个真实 requestId", batches.length === 5 && batches.every((batch) => {
+    const ids = (batch.events || []).filter((event) => event.requestId).map((event) => event.requestId);
+    return ids.length === 1 && calls.some((call) => call.requestId === ids[0]);
+  }), JSON.stringify(batches.map((batch) => (batch.events || []).filter((event) => event.requestId).map((event) => event.requestId))));
+  check("response_feedback 拉取 5 次", state.feedbackChecked === 5, String(state.feedbackChecked));
+  const hasBun = (path) => state.requests.some((item) => item.path === path && item.ua === "Bun/1.3.14");
+  check("换票/资料/模型/额度/奖励统一 Bun/1.3.14", [
+    "/oauth/token",
+    "/api/oauth/profile",
+    "/api/phanthy_code/models",
+    "/api/oauth/usage",
+    "/api/work/rewards",
+  ].every(hasBun), JSON.stringify(state.requests.filter((item) => item.ua !== "Bun/1.3.14" && item.path !== "/v1/messages")));
+  check("伴随接口统一 Bun/1.3.14", [
+    "/api/phanthy_code/task_quality",
+    "/api/oauth/usage/requests",
+    "/api/phanthy_code/response_feedback",
+  ].every(hasBun));
+  check("注册走桌面且签名", state.requests.some((item) => item.path === "/api/oauth/desktop-installations/register" && item.ua === "Bun/1.3.14" && item.signed));
+  check("推理令牌走桌面且签名", state.requests.some((item) => item.path === "/api/oauth/activities/summary" && item.ua === "Bun/1.3.14" && item.signed));
+  check("签到走桌面且签名", state.requests.some((item) => item.path === "/api/oauth/rewards" && item.ua === "Bun/1.3.14" && item.signed));
+  check("对话走桌面画像且带证明", state.requests.some((item) => item.path === "/v1/messages" && item.query === "?beta=true" && item.ua.startsWith("claude-cli/2.1.346") && item.signed));
+}
+
+mock.kill();
+console.log(failures === 0 ? "\nE2E PASS" : `\n${failures} FAILED`);
+process.exit(failures === 0 ? 0 : 1);

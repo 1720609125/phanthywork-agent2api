@@ -1,0 +1,25 @@
+[package]
+name = "agent2api-wasm-phanthy"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Agent2API provider plugin: PhanthyWork (OAuth paste login, desktop inference signing, check-in, wallet usage)"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+agent2api-wasm-sdk = { git = "https://github.com/ProvidersPlugin/Agent2Providers.git", rev = "06f39dd8b81ffddc7bb4892c68c6e7eda00cdd4e", package = "agent2api-wasm-sdk" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+sha2 = "0.10"
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

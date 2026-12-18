@@ -1,0 +1,441 @@
+// 本地 mock 上游：按 PhanthyWork 2.56.1 桌面画像校验对话与伴随上报。
+// 覆盖 /v1/messages?beta=true 头/体/证明、request-id、usage/requests、task_quality、response_feedback。
+import http from "node:http";
+import crypto from "node:crypto";
+
+const port = Number(process.argv[2] || 8899);
+const DESKTOP_BETA =
+  "claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27,mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13,effort-2025-11-24,thinking-display-updates-2026-08-18";
+const FORBIDDEN_PCL_HEADERS = [
+  "x-phanthy-client-source",
+  "x-phanthy-product",
+  "x-phanthy-cli-device",
+  "x-phanthy-project",
+  "x-phanthy-session",
+  "x-phanthy-request",
+  "x-phanthy-client",
+  "x-phanthy-client-version",
+];
+const state = {
+  identityPk: null,
+  devicePk: null,
+  inferencePk: null,
+  installationId: null,
+  claimed: false,
+  bills: [],
+  v1Checked: 0,
+  proofChecked: 0,
+  desktopChatChecked: 0,
+  usageRequestsChecked: 0,
+  taskQualityChecked: 0,
+  feedbackChecked: 0,
+  usageReported: [],
+  taskQualityBatches: [],
+  feedbackPulls: [],
+  failures: [],
+  requests: [],
+  chatCalls: [],
+  pclHeadersSeen: [],
+};
+
+const b64u = (buf) => Buffer.from(buf).toString("base64url");
+const sha = (text) => b64u(crypto.createHash("sha256").update(text).digest());
+const json = (res, status, body, headers = {}) => {
+  const text = JSON.stringify(body);
+  res.writeHead(status, {
+    "content-type": "application/json",
+    "content-length": Buffer.byteLength(text),
+    ...headers,
+  });
+  res.end(text);
+};
+
+function verify(pk, message, signature) {
+  try {
+    const key = crypto.createPublicKey({ key: Buffer.from(pk, "base64url"), format: "der", type: "spki" });
+    return crypto.verify(null, Buffer.from(message), key, Buffer.from(signature, "base64url"));
+  } catch {
+    return false;
+  }
+}
+
+function readBody(req) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => resolve(Buffer.concat(chunks)));
+  });
+}
+
+function checkV1(req, raw, path) {
+  const signature = req.headers["x-desktop-signature"];
+  if (!signature) return "缺少 x-desktop-signature";
+  const canonical = [
+    "v1",
+    req.method,
+    path,
+    req.headers["x-desktop-timestamp"],
+    req.headers["x-desktop-nonce"],
+    sha(raw.toString("utf8")),
+    req.headers["idempotency-key"] || "",
+  ].join("\n");
+  if (!verify(state.identityPk, canonical, signature)) return "v1 签名不匹配";
+  state.v1Checked += 1;
+  return null;
+}
+
+function jwt() {
+  const header = b64u(JSON.stringify({ alg: "EdDSA", typ: "JWT" }));
+  const payload = b64u(JSON.stringify({
+    exp: Math.floor(Date.now() / 1000) + 3600,
+    sub: "acct-1",
+    proof_version: 2,
+    inference_public_key: state.inferencePk,
+    installation_id: state.installationId,
+  }));
+  return `${header}.${payload}.${b64u(crypto.randomBytes(64))}`;
+}
+
+function checkProof(req, raw, path) {
+  const token = req.headers["x-phanthy-desktop-session"];
+  const signature = req.headers["x-phanthy-proof-signature"];
+  if (!token || !signature) return "缺少 desktop-inference-v2 证明";
+  const canonical = [
+    "desktop-inference-v2",
+    req.method,
+    path,
+    req.headers["x-phanthy-proof-timestamp"],
+    req.headers["x-phanthy-proof-nonce"],
+    sha(raw.toString("utf8")),
+    sha(req.headers.authorization || ""),
+    sha(token),
+    req.headers["x-request-id"] || "",
+    req.headers["x-claude-code-session-id"] || "",
+    req.headers["x-phanthy-expert-id"] || "",
+    req.headers["x-phanthy-skill-names"] || "",
+  ].join("\n");
+  if (!verify(state.inferencePk, canonical, signature)) return "desktop-inference-v2 签名不匹配";
+  state.proofChecked += 1;
+  return null;
+}
+
+function isIsoMs(text) {
+  return typeof text === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(text);
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://127.0.0.1:${port}`);
+  const path = url.pathname;
+  const raw = await readBody(req);
+  const contentType = String(req.headers["content-type"] || "");
+  let body = {};
+  if (raw.length) {
+    if (contentType.includes("json")) body = JSON.parse(raw.toString("utf8"));
+    else body = Object.fromEntries(new URLSearchParams(raw.toString("utf8")));
+  }
+  const ua = String(req.headers["user-agent"] || "");
+  const seenPcl = FORBIDDEN_PCL_HEADERS.filter((name) => req.headers[name] !== undefined);
+  if (seenPcl.length) {
+    state.pclHeadersSeen.push({ path, headers: seenPcl });
+    state.failures.push(`${path}: 出现 PCL 请求头 ${seenPcl.join(",")}`);
+  }
+  if (ua.startsWith("phanthy-code-launcher/") || ua.startsWith("phanthy-code-cli/")) {
+    state.failures.push(`${path}: 出现旧身份 UA ${ua}`);
+  }
+  state.requests.push({
+    method: req.method,
+    path,
+    query: url.search,
+    ua,
+    accept: String(req.headers.accept || ""),
+    signed: Boolean(req.headers["x-desktop-signature"] || req.headers["x-phanthy-proof-signature"]),
+  });
+
+  try {
+    if (path === "/oauth/token") {
+      return json(res, 200, { access_token: "at_test_123", refresh_token: "rt_next_456", expires_in: 1800, token_type: "Bearer" });
+    }
+    if (path === "/api/oauth/profile") {
+      return json(res, 200, { account: { uuid: "acct-1", email: "demo@example.com", name: "Demo" } });
+    }
+    if (path === "/api/oauth/desktop-installations/register") {
+      state.identityPk = body.public_key;
+      state.devicePk = body.device_public_key;
+      state.inferencePk = body.inference_public_key;
+      const pubDer = Buffer.from(body.public_key, "base64url");
+      const installation = "di_" + b64u(crypto.createHash("sha256").update(pubDer.subarray(12)).digest());
+      state.installationId = installation;
+      if (body.edition !== "phanthy_work" || body.version !== "2.56.1") {
+        state.failures.push(`设备注册版本/版本类型异常: ${body.edition}/${body.version}`);
+      }
+      const canonical = [
+        "desktop-device-v1",
+        "acct-1",
+        installation,
+        body.public_key,
+        body.inference_public_key,
+        req.headers["x-desktop-timestamp"],
+        req.headers["x-desktop-nonce"],
+      ].join("\n");
+      const ok = verify(state.devicePk, canonical, body.device_signature);
+      if (!ok) state.failures.push("设备注册签名不匹配");
+      return json(res, 200, { registered: ok });
+    }
+    if (path === "/api/oauth/activities/summary") {
+      const problem = checkV1(req, raw, path);
+      if (problem) state.failures.push(`summary: ${problem}`);
+      return json(res, 200, {
+        desktop_inference_token: jwt(),
+        feature_flags: { daily_enabled: true },
+        daily: { status: state.claimed ? "granted_today" : "eligible_today", server_date: "2026-12-14", streak: 3 },
+      });
+    }
+    if (path === "/api/oauth/activities/daily-login/claim") {
+      const problem = checkV1(req, raw, path);
+      if (problem) state.failures.push(`claim: ${problem}`);
+      if (!/^daily:di_[A-Za-z0-9_-]+:2026-12-14$/.test(req.headers["idempotency-key"] || "")) {
+        state.failures.push(`claim 幂等键异常: ${req.headers["idempotency-key"]}`);
+      }
+      if (!state.claimed) {
+        state.claimed = true;
+        state.bills.push({ id: "bill-1", event_name: "daily_login", points: 12, created_at: "2026-12-14T08:00:00.000Z" });
+        return json(res, 200, { claimed: true });
+      }
+      return json(res, 409, { error: { message: "already claimed" } });
+    }
+    if (path === "/api/oauth/rewards") {
+      const problem = checkV1(req, raw, path);
+      if (problem) state.failures.push(`rewards: ${problem}`);
+      return json(res, 200, {
+        daily: { server_date: "2026-12-14", status: state.claimed ? "granted_today" : "eligible_today", streak: 3 },
+        bills: state.bills,
+      });
+    }
+    if (path === "/api/phanthy_code/models") {
+      return json(res, 200, {
+        models: [
+          { id: "phanthy/claude-sonnet-4.5", name: "Sonnet 4.5" },
+          { id: "phanthy/deepseek-v4.1-flash-1017", name: "DeepSeek V4.1 Flash" },
+          { id: "phanthy/gpt-5.1", name: "GPT 5.1" },
+        ],
+      });
+    }
+    if (path === "/api/work/rewards") {
+      return json(res, 200, {
+        wallet: {
+          availablePoints: 3281,
+          totalPoints: 3300,
+          reservedPoints: 0,
+          expiringWithin30Days: 3281,
+          nextExpiry: "2027-01-13T16:41:41.974Z",
+          sourceSummaries: {
+            subscription: {
+              remainingPoints: 2981,
+              usedPoints: 19,
+              totalPoints: 3000,
+              expiresAt: "2027-01-13T16:41:41.974Z",
+            },
+            campaign: {
+              remainingPoints: 300,
+              usedPoints: 0,
+              totalPoints: 300,
+              expiresAt: "2027-01-13T16:42:34.877Z",
+            },
+          },
+        },
+      });
+    }
+    if (path === "/api/oauth/usage") {
+      return json(res, 200, {
+        windows: [
+          { name: "5 小时窗口", utilization: 12, resets_at: "2026-12-14T18:00:00Z" },
+          {
+            name: "每月窗口",
+            utilization: 1,
+            remaining_percentage: 99,
+            used_credits: 19,
+            remaining_credits: 2981,
+            total_credits: 3000,
+            resets_at: "2027-01-13T16:41:41.974Z",
+          },
+        ],
+      });
+    }
+    if (path === "/api/oauth/usage/summary") {
+      return json(res, 200, { plan: { name: "Pro", expires_at: "2027-01-13T16:41:41.974Z" } });
+    }
+    if (path === "/api/oauth/usage/requests") {
+      if (req.method !== "POST" || ua !== "Bun/1.3.14" || req.headers.accept !== "*/*") {
+        state.failures.push(`usage/requests 请求画像异常: ${req.method} ${ua} ${req.headers.accept}`);
+      }
+      const ids = Array.isArray(body.requestIds) ? body.requestIds : [];
+      if (!ids.length) state.failures.push("usage/requests requestIds 为空");
+      for (const id of ids) {
+        const known = state.chatCalls.find((call) => call.requestId === id);
+        if (!known) state.failures.push(`usage/requests 报告了未知 requestId: ${id}`);
+        state.usageReported.push(id);
+      }
+      state.usageRequestsChecked += 1;
+      return json(res, 200, {
+        requests: ids.map((id) => ({ request_id: id, status: "settled", cost_points: 0 })),
+      });
+    }
+    if (path === "/api/phanthy_code/response_feedback") {
+      if (req.method !== "GET" || ua !== "Bun/1.3.14") {
+        state.failures.push(`response_feedback 请求画像异常: ${req.method} ${ua}`);
+      }
+      const sessionId = url.searchParams.get("sessionId") || "";
+      const installationId = url.searchParams.get("installationId") || "";
+      if (!state.chatCalls.some((call) => call.claude === sessionId)) {
+        state.failures.push(`response_feedback sessionId 未在对话中出现: ${sessionId}`);
+      }
+      if (!state.installationId || installationId !== state.installationId) {
+        state.failures.push(`response_feedback installationId 不匹配: ${installationId}`);
+      }
+      state.feedbackChecked += 1;
+      state.feedbackPulls.push({ sessionId, installationId });
+      return json(res, 200, { schemaVersion: 1, feedbacks: [] });
+    }
+    if (path === "/api/phanthy_code/task_quality") {
+      if (req.method !== "POST" || ua !== "Bun/1.3.14" || req.headers.accept !== "*/*") {
+        state.failures.push(`task_quality 请求画像异常: ${req.method} ${ua} ${req.headers.accept}`);
+      }
+      const metaProblems = [];
+      if (body.schemaVersion !== 1) metaProblems.push("schemaVersion");
+      if (body.ruleset !== "desktop-session-v1") metaProblems.push("ruleset");
+      if (!/^[0-9a-f]{64}$/.test(body.ownerKey || "")) metaProblems.push("ownerKey");
+      if (body.product !== "phanthy_work") metaProblems.push("product");
+      if (body.clientVersion !== "2.56.1") metaProblems.push("clientVersion");
+      if (body.clientPlatform !== "win32-x64") metaProblems.push("clientPlatform");
+      if (!state.installationId || body.installationId !== state.installationId) metaProblems.push("installationId");
+      if (body.collectionGaps !== 0) metaProblems.push("collectionGaps");
+      const events = Array.isArray(body.events) ? body.events : [];
+      const types = events.map((event) => event.type);
+      for (const required of ["submitted", "request_observed", "execution_completed"]) {
+        if (!types.includes(required)) metaProblems.push(`缺少事件 ${required}`);
+      }
+      for (const event of events) {
+        if (!event.id || !event.sessionId || !event.taskId || !isIsoMs(event.at)) {
+          metaProblems.push(`事件字段异常: ${JSON.stringify(event).slice(0, 120)}`);
+        }
+      }
+      const requestEvent = events.find((event) => event.type === "request_observed" && event.requestId);
+      if (!requestEvent) {
+        metaProblems.push("缺少带 requestId 的 request_observed");
+      } else {
+        const chat = state.chatCalls.find((call) => call.requestId === requestEvent.requestId);
+        if (!chat) metaProblems.push(`task_quality requestId 未对应真实请求: ${requestEvent.requestId}`);
+        else if (requestEvent.sessionId !== chat.claude) metaProblems.push("task_quality sessionId 与对话不一致");
+      }
+      const modelEvent = events.find((event) => event.type === "request_observed" && event.model);
+      if (!modelEvent) {
+        metaProblems.push("缺少带 model 的 request_observed");
+      } else {
+        const sessionId = modelEvent.sessionId;
+        const chat = state.chatCalls.find((call) => call.claude === sessionId);
+        if (!chat || modelEvent.model !== chat.responseModel) {
+          metaProblems.push(`task_quality model 不一致: ${modelEvent.model}`);
+        }
+      }
+      if (metaProblems.length) state.failures.push(`task_quality 校验失败: ${metaProblems.join("; ")}`);
+      state.taskQualityChecked += 1;
+      state.taskQualityBatches.push(body);
+      return json(res, 200, { schemaVersion: 1, acknowledged: [], collectionGaps: 0 });
+    }
+    if (path === "/v1/messages") {
+      const claudeSession = String(req.headers["x-claude-code-session-id"] || "");
+      let metadata = null;
+      if (body.metadata && typeof body.metadata.user_id === "string") {
+        try { metadata = JSON.parse(body.metadata.user_id); } catch { metadata = null; }
+      }
+      const checks = {
+        betaQuery: url.searchParams.get("beta") === "true",
+        userAgent: ua === "claude-cli/2.1.346 (external, sdk-cli)",
+        accept: req.headers.accept === "application/json",
+        anthropicVersion: req.headers["anthropic-version"] === "2023-06-01",
+        anthropicBeta: req.headers["anthropic-beta"] === DESKTOP_BETA,
+        dangerousDirect: req.headers["anthropic-dangerous-direct-browser-access"] === "true",
+        xApp: req.headers["x-app"] === "cli",
+        sessionUuid: /^[0-9a-f-]{36}$/.test(claudeSession),
+        noRequestId: !req.headers["x-request-id"],
+        stainlessArch: req.headers["x-stainless-arch"] === "x64",
+        stainlessLang: req.headers["x-stainless-lang"] === "js",
+        stainlessOs: req.headers["x-stainless-os"] === "Windows",
+        stainlessPackage: req.headers["x-stainless-package-version"] === "0.128.0",
+        stainlessRetry: req.headers["x-stainless-retry-count"] === "0",
+        stainlessRuntime: req.headers["x-stainless-runtime"] === "node",
+        stainlessRuntimeVersion: req.headers["x-stainless-runtime-version"] === "v26.12.1",
+        stainlessTimeout: req.headers["x-stainless-timeout"] === "120",
+        proofHeaders: Boolean(req.headers["x-phanthy-desktop-session"]) && Boolean(req.headers["x-phanthy-proof-signature"]),
+        stream: body.stream === true,
+        maxTokens: body.max_tokens === 32000,
+        thinking: body.thinking?.type === "adaptive" && body.thinking?.display === "updates",
+        contextManagement:
+          Array.isArray(body.context_management?.edits) &&
+          body.context_management.edits[0]?.type === "clear_thinking_20251015" &&
+          body.context_management.edits[0]?.keep === "all",
+        outputConfig: body.output_config?.effort === "high",
+        metadata:
+          Boolean(metadata) &&
+          /^[0-9a-f]{64}$/.test(metadata.device_id || "") &&
+          metadata.account_uuid === "" &&
+          metadata.session_id === claudeSession,
+        messages: Array.isArray(body.messages) && body.messages.length > 0,
+        model: typeof body.model === "string" && body.model.length > 0,
+      };
+      const failedChecks = Object.entries(checks).filter(([, ok]) => !ok).map(([name]) => name);
+      const proofProblem = checkProof(req, raw, "/v1/messages");
+      if (failedChecks.length || proofProblem) {
+        state.failures.push(`对话画像校验失败: ${failedChecks.join(",")} proof=${proofProblem || "ok"}`);
+        return json(res, 403, { error: { code: "request_not_authorized", message: "not desktop client" } });
+      }
+      state.desktopChatChecked += 1;
+      const requestId = `req_${String(state.chatCalls.length + 1).padStart(3, "0")}`;
+      const tail = String(body.model).split("/").pop();
+      const responseModel = `phanthy.com/${tail}`;
+      state.chatCalls.push({
+        requestId,
+        claude: claudeSession,
+        model: String(body.model),
+        responseModel,
+        metadataDeviceId: metadata.device_id,
+        query: url.search,
+      });
+      res.writeHead(200, {
+        "content-type": "text/event-stream",
+        "request-id": requestId,
+        "x-request-id": requestId,
+      });
+      const send = (type, payload) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...payload })}\n\n`);
+      send("message_start", { message: { model: responseModel, usage: { input_tokens: 21 } } });
+      send("content_block_delta", { index: 0, delta: { type: "text_delta", text: "你好" } });
+      send("content_block_delta", { index: 0, delta: { type: "text_delta", text: "，世界" } });
+      send("message_delta", { delta: { stop_reason: "end_turn" }, usage: { output_tokens: 5 } });
+      send("message_stop", {});
+      return res.end();
+    }
+    if (path === "/__state") {
+      return json(res, 200, {
+        failures: state.failures,
+        v1Checked: state.v1Checked,
+        proofChecked: state.proofChecked,
+        desktopChatChecked: state.desktopChatChecked,
+        usageRequestsChecked: state.usageRequestsChecked,
+        taskQualityChecked: state.taskQualityChecked,
+        feedbackChecked: state.feedbackChecked,
+        pclHeadersSeen: state.pclHeadersSeen,
+        usageReported: state.usageReported,
+        taskQualityBatches: state.taskQualityBatches,
+        feedbackPulls: state.feedbackPulls,
+        requests: state.requests,
+        chatCalls: state.chatCalls,
+      });
+    }
+    return json(res, 404, { error: { message: `no route ${path}` } });
+  } catch (error) {
+    state.failures.push(String(error));
+    return json(res, 500, { error: { message: String(error) } });
+  }
+});
+
+server.listen(port, "127.0.0.1", () => console.log(`mock upstream on ${port}`));
