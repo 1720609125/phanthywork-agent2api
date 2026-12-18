@@ -1,10 +1,11 @@
 //! 桌面端伴随上报：task_quality 事件流、usage/requests 结算与 feedback 拉取。
 //!
-//! 所有字段按 PhanthyWork 2.56.1 抓包对齐；上报是 best-effort，失败不影响对话本身。
+//! 所有字段按 PhanthyWork 2.56.1 抓包对齐；对话前强制预检 task_quality，
+//! 预检 POST 不成功就直接中止对话，避免产生“有对话、无伴随上报”的风险画像缺口。
 //! 关键约束：task_quality 里的 requestId / sessionId / model 必须来自真实的
 //! `/v1/messages` 响应与当前会话，不能伪造。
 
-use agent2api_wasm_sdk::{json, Value};
+use agent2api_wasm_sdk::{json, Error, Result, Value};
 
 use crate::api;
 use crate::device;
@@ -23,6 +24,22 @@ pub struct TurnReport<'a> {
     pub response_model: &'a str,
     pub observed_at_ms: i64,
     pub completed_at_ms: i64,
+}
+
+fn task_quality_meta_body(device: &Value, events: Vec<Value>) -> Value {
+    let platform = device["platform"].as_str().unwrap_or("win32");
+    let arch = device["arch"].as_str().unwrap_or("x64");
+    json!({
+        "schemaVersion": 1,
+        "ruleset": "desktop-session-v1",
+        "ownerKey": device::owner_key(device),
+        "product": "phanthy_work",
+        "clientVersion": device::APP_VERSION,
+        "clientPlatform": format!("{platform}-{arch}"),
+        "installationId": device["installationId"],
+        "events": events,
+        "collectionGaps": 0
+    })
 }
 
 fn task_quality_body(device: &Value, turn: &TurnReport) -> Value {
@@ -70,22 +87,39 @@ fn task_quality_body(device: &Value, turn: &TurnReport) -> Value {
         "taskId": session_id
     }));
 
-    let platform = device["platform"].as_str().unwrap_or("win32");
-    let arch = device["arch"].as_str().unwrap_or("x64");
-    json!({
-        "schemaVersion": 1,
-        "ruleset": "desktop-session-v1",
-        "ownerKey": device::owner_key(device),
-        "product": "phanthy_work",
-        "clientVersion": device::APP_VERSION,
-        "clientPlatform": format!("{platform}-{arch}"),
-        "installationId": device["installationId"],
-        "events": events,
-        "collectionGaps": 0
-    })
+    task_quality_meta_body(device, events)
 }
 
-/// 在流式响应结束后按桌面端行为补发伴随请求；任何失败都静默忽略。
+fn send_task_quality(secret: &Value, token: &str, body: &Value) -> Result<Value> {
+    let (status, response) = api::companion_post(secret, token, TASK_QUALITY_PATH, body)
+        .map_err(|error| {
+            Error::http(503, format!("task_quality 预检失败，已中止对话：{}", error.message))
+                .with_code("task_quality_preflight_failed")
+        })?;
+    if !(200..300).contains(&status) {
+        let error = if status == 401 {
+            api::http_error(status, &response).with_code("task_quality_preflight_failed")
+        } else {
+            Error::http(503, format!("task_quality 预检失败（HTTP {status}），已中止对话：{}", api::error_text(&response)))
+                .with_code("task_quality_preflight_failed")
+        };
+        return Err(error);
+    }
+    if response["schemaVersion"].as_i64() != Some(1) || !response["acknowledged"].is_array() {
+        return Err(Error::http(502, "task_quality 响应校验失败，已中止对话")
+            .with_code("task_quality_ack_invalid"));
+    }
+    Ok(response)
+}
+
+/// 对话前预检：发送与桌面端空批次一致的空 events 心跳，HTTP 2xx 且响应
+/// `schemaVersion=1` + `acknowledged` 数组才算成功；失败时调用方必须中止对话。
+pub fn preflight(secret: &Value, token: &str) -> Result<()> {
+    let body = task_quality_meta_body(&secret["device"], Vec::new());
+    send_task_quality(secret, token, &body).map(|_| ())
+}
+
+/// 在流式响应结束后按桌面端行为补发伴随请求；对话后的上报失败静默忽略。
 pub fn report_turn(secret: &Value, token: &str, turn: &TurnReport) {
     let device = &secret["device"];
 
@@ -95,7 +129,7 @@ pub fn report_turn(secret: &Value, token: &str, turn: &TurnReport) {
     }
 
     let body = task_quality_body(device, turn);
-    let _ = api::companion_post(secret, token, TASK_QUALITY_PATH, &body);
+    let _ = send_task_quality(secret, token, &body);
 
     let installation = device["installationId"].as_str().unwrap_or("");
     if !turn.session_id.is_empty() && !installation.is_empty() {

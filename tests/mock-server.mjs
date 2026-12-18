@@ -28,6 +28,9 @@ const state = {
   desktopChatChecked: 0,
   usageRequestsChecked: 0,
   taskQualityChecked: 0,
+  taskQualityPreflights: 0,
+  taskQualityRejected: 0,
+  failTaskQuality: false,
   feedbackChecked: 0,
   usageReported: [],
   taskQualityBatches: [],
@@ -152,6 +155,10 @@ const server = http.createServer(async (req, res) => {
   });
 
   try {
+    if (path === "/__control") {
+      if (typeof body.failTaskQuality === "boolean") state.failTaskQuality = body.failTaskQuality;
+      return json(res, 200, { failTaskQuality: state.failTaskQuality });
+    }
     if (path === "/oauth/token") {
       return json(res, 200, { access_token: "at_test_123", refresh_token: "rt_next_456", expires_in: 1800, token_type: "Bearer" });
     }
@@ -300,6 +307,10 @@ const server = http.createServer(async (req, res) => {
       if (req.method !== "POST" || ua !== "Bun/1.3.14" || req.headers.accept !== "*/*") {
         state.failures.push(`task_quality 请求画像异常: ${req.method} ${ua} ${req.headers.accept}`);
       }
+      if (state.failTaskQuality) {
+        state.taskQualityRejected += 1;
+        return json(res, 503, { error: { message: "task_quality temporarily unavailable" } });
+      }
       const metaProblems = [];
       if (body.schemaVersion !== 1) metaProblems.push("schemaVersion");
       if (body.ruleset !== "desktop-session-v1") metaProblems.push("ruleset");
@@ -310,6 +321,12 @@ const server = http.createServer(async (req, res) => {
       if (!state.installationId || body.installationId !== state.installationId) metaProblems.push("installationId");
       if (body.collectionGaps !== 0) metaProblems.push("collectionGaps");
       const events = Array.isArray(body.events) ? body.events : [];
+      if (!events.length) {
+        if (metaProblems.length) state.failures.push(`task_quality 预检校验失败: ${metaProblems.join("; ")}`);
+        state.taskQualityPreflights += 1;
+        state.taskQualityChecked += 1;
+        return json(res, 200, { schemaVersion: 1, acknowledged: [], collectionGaps: 0 });
+      }
       const types = events.map((event) => event.type);
       for (const required of ["submitted", "request_observed", "execution_completed"]) {
         if (!types.includes(required)) metaProblems.push(`缺少事件 ${required}`);
@@ -340,7 +357,7 @@ const server = http.createServer(async (req, res) => {
       if (metaProblems.length) state.failures.push(`task_quality 校验失败: ${metaProblems.join("; ")}`);
       state.taskQualityChecked += 1;
       state.taskQualityBatches.push(body);
-      return json(res, 200, { schemaVersion: 1, acknowledged: [], collectionGaps: 0 });
+      return json(res, 200, { schemaVersion: 1, acknowledged: events.map((event) => event.id), collectionGaps: 0 });
     }
     if (path === "/v1/messages") {
       const claudeSession = String(req.headers["x-claude-code-session-id"] || "");
@@ -349,6 +366,7 @@ const server = http.createServer(async (req, res) => {
         try { metadata = JSON.parse(body.metadata.user_id); } catch { metadata = null; }
       }
       const checks = {
+        taskQualityPreflight: state.taskQualityPreflights >= state.chatCalls.length + 1,
         betaQuery: url.searchParams.get("beta") === "true",
         userAgent: ua === "claude-cli/2.1.346 (external, sdk-cli)",
         accept: req.headers.accept === "application/json",
@@ -422,6 +440,9 @@ const server = http.createServer(async (req, res) => {
         desktopChatChecked: state.desktopChatChecked,
         usageRequestsChecked: state.usageRequestsChecked,
         taskQualityChecked: state.taskQualityChecked,
+        taskQualityPreflights: state.taskQualityPreflights,
+        taskQualityRejected: state.taskQualityRejected,
+        failTaskQuality: state.failTaskQuality,
         feedbackChecked: state.feedbackChecked,
         pclHeadersSeen: state.pclHeadersSeen,
         usageReported: state.usageReported,

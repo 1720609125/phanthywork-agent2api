@@ -266,6 +266,23 @@ console.log("== conversation（/v1/messages 流式 + 会话复用）");
   check("无 session 兜底首轮成功", !fallback1.error, JSON.stringify(fallback1).slice(0, 200));
   const fallback2 = ask("", "无会话兜底");
   check("无 session 兜底次轮成功", !fallback2.error, JSON.stringify(fallback2).slice(0, 200));
+
+  const control = (failTaskQuality) => curl({
+    method: "POST",
+    url: `${BASE}/__control`,
+    headers: { "content-type": "application/json" },
+    body: Buffer.from(JSON.stringify({ failTaskQuality })).toString("base64"),
+  });
+  const mockState = () => JSON.parse(curl({ method: "GET", url: `${BASE}/__state`, headers: {} }).data.toString("utf8"));
+  control(true);
+  const before = mockState();
+  const blocked = ask("conv-e2e-preflight-fail", "预检失败不应发起上游对话");
+  check("task_quality 预检失败时对话返回错误", Boolean(blocked.error), JSON.stringify(blocked).slice(0, 260));
+  check("预检失败错误码为 task_quality_preflight_failed", blocked.error?.code === "task_quality_preflight_failed", JSON.stringify(blocked.error));
+  const after = mockState();
+  check("预检失败没有发出 /v1/messages", after.chatCalls.length === before.chatCalls.length, JSON.stringify({ before: before.chatCalls.length, after: after.chatCalls.length }));
+  check("预检失败计数 +1", after.taskQualityRejected === before.taskQualityRejected + 1, JSON.stringify({ before: before.taskQualityRejected, after: after.taskQualityRejected }));
+  control(false);
 }
 
 console.log("== mock 侧校验");
@@ -289,7 +306,9 @@ console.log("== mock 侧校验");
     check("usage/requests 报告了所有 request-id", calls.every((call) => state.usageReported.includes(call.requestId)), JSON.stringify(state.usageReported));
   }
   check("usage/requests 上报 5 次", state.usageRequestsChecked === 5, String(state.usageRequestsChecked));
-  check("task_quality 上报 5 次", state.taskQualityChecked === 5, String(state.taskQualityChecked));
+  check("task_quality 预检 5 次", state.taskQualityPreflights === 5, String(state.taskQualityPreflights));
+  check("task_quality 预检失败 1 次", state.taskQualityRejected === 1, String(state.taskQualityRejected));
+  check("task_quality 成功上报共 10 次（5 预检 + 5 完整批次）", state.taskQualityChecked === 10, String(state.taskQualityChecked));
   const batches = state.taskQualityBatches || [];
   check(
     "task_quality 每批含 submitted/request_observed/execution_completed",

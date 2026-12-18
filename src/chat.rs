@@ -38,6 +38,14 @@ pub fn conversation(params: &Value) -> Result<Value> {
     let mut secret = original.clone();
     // 对话使用桌面推理票 + desktop-inference-v2 证明，请求画像与 PhanthyWork 2.56.1 一致。
     let inference = api::prepare(&mut secret, &original, &token, false)?;
+    if let Err(error) = companion::preflight(&secret, &token) {
+        if error.status == Some(401) {
+            token = crate::account::ensure(true)?;
+            companion::preflight(&secret, &token)?;
+        } else {
+            return Err(error);
+        }
+    }
     let claude_session = match conversation_key(params, &body) {
         Some(key) => claude_session(&key)?,
         None => random_uuid()?,

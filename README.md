@@ -2,12 +2,12 @@
 
 把 `code.phanthy.com` 接进 [Agent2API](https://github.com/aimod-cc/Agent2API)。Rust → `wasm32-unknown-unknown`，单文件约 510 KB，纯 HTTP，不需要本机回环或 sidecar 进程。
 
-当前版本：**0.1.0**（`pack.json` / `Cargo.toml` 同步，独立仓库全新起版）。
+当前版本：**0.1.1**（`pack.json` / `Cargo.toml` 同步）。
 
 ## 安装
 
-1. 导入 `agent2api-wasm-phanthy-0.1.0-wasm32-unknown-unknown.zip`（Releases 发布后为同名资产），在 Agent2API「插件」里导入；
-2. 或本地构建后导入 `dist/agent2api-wasm-phanthy-0.1.0-wasm32-unknown-unknown.zip`。
+1. 导入 `agent2api-wasm-phanthy-0.1.1-wasm32-unknown-unknown.zip`（Releases 发布后为同名资产），在 Agent2API「插件」里导入；
+2. 或本地构建后导入 `dist/agent2api-wasm-phanthy-0.1.1-wasm32-unknown-unknown.zip`。
 
 包内结构：`pack.json`、`wasm.json`、`phanthy.wasm`、`assets/logo.png`、`README.md`、`LICENSE`。
 
@@ -28,7 +28,7 @@ https://gitee.com/agentmax/agent2api-plugin-source/raw/master/catalog.json
 | 网页登录 | 官方授权页 + PKCE（S256），把**地址栏整条回跳网址**粘回来即可；不声明 `login.managed` / `login.loopback`，云端网关、远程面板同样可用 |
 | 手动凭据 | 粘贴 `refresh_token` 或整个 `credentials.json` 内容 |
 | 对话 | 纯 PhanthyWork 2.56.1 桌面画像：`POST /v1/messages?beta=true`，Claude Code 2.1.346 内核 UA/请求头/请求体 + `desktop-inference-v2` 证明；401 刷新一次；同一会话复用 `x-claude-code-session-id`（24h TTL），新会话换新 |
-| 伴随上报 | 对话结束后按桌面行为 best-effort 上报：`/api/oauth/usage/requests`（真实响应头 `request-id`）、`/api/phanthy_code/task_quality`（`submitted` / `request_observed`（真实 requestId 与模型）/ `execution_completed`）、`/api/phanthy_code/response_feedback` |
+| 伴随上报 | 对话前预检 `task_quality`（空 events 心跳，HTTP 2xx + `schemaVersion:1` + `acknowledged` 才放行）；对话结束后 best-effort 上报：`/api/oauth/usage/requests`（真实响应头 `request-id`）、`/api/phanthy_code/task_quality`（`submitted` / `request_observed`（真实 requestId 与模型）/ `execution_completed`）、`/api/phanthy_code/response_feedback` |
 | 模型目录 | `GET /api/phanthy_code/models`，`phanthy/` 前缀原样保留 |
 | 额度 | 钱包积分 + 套餐/奖励拆分 + 用量窗口，输出宿主认识的 `available` / `totalLeft` / `planLeft` / `bonusLeft`、`windows[]`、`credits[]`、`quotaSources[]` |
 | 限制器 | `quotaSources` 提供账号余额与各时间窗（`5h` 滚动、`daily`、`weekly`、`monthly`）读数，宿主可直接配条件 |
@@ -62,9 +62,10 @@ https://gitee.com/agentmax/agent2api-plugin-source/raw/master/catalog.json
 
 会话 ID 复用：同一对话多轮请求固定同一个 `x-claude-code-session-id`，新对话重新生成；不发送 `x-phanthy-session` / `x-phanthy-request` / `x-phanthy-client`。会话键优先取宿主传入的 `session`，没有时用首条 system/developer + 首条 user 消息哈希兜底；保存在宿主 conversation 状态（schema=1，24h TTL）。
 
-伴随上报（每轮对话流结束后 best-effort，失败不影响对话）：
+伴随上报（对话前先做准入门槛，对话后 best-effort 上报）：
 
-1. 从 `/v1/messages` 响应头读取 `request-id`（缺失时回退 `x-request-id`），`POST /api/oauth/usage/requests` 上报 `{"requestIds":[...]}`；
+0. **对话前预检**：`POST /api/phanthy_code/task_quality` 发送 `events: []` 空批次心跳（与桌面端 30 秒空批次同形），必须 HTTP 2xx 且响应含 `schemaVersion: 1` 和 `acknowledged` 数组；否则返回 `task_quality_preflight_failed` 并中止，**不会发出 `/v1/messages`**（401 时刷新凭据重试一次预检）；
+1. 对话流结束后，从 `/v1/messages` 响应头读取 `request-id`（缺失时回退 `x-request-id`），`POST /api/oauth/usage/requests` 上报 `{"requestIds":[...]}`；
 2. `POST /api/phanthy_code/task_quality` 上报 `schemaVersion:1`、`ruleset:desktop-session-v1`、`product:phanthy_work`、`clientVersion:2.56.1`、`clientPlatform:<platform>-<arch>`、`installationId`、`ownerKey`、`collectionGaps:0`，事件包含 `submitted`、`request_observed`（真实 `requestId` 与响应模型）、`execution_completed`；
 3. `GET /api/phanthy_code/response_feedback?sessionId=...&installationId=...` 拉取反馈。
 
@@ -98,8 +99,8 @@ https://code.phanthy.com/oauth/code/success?code=...&state=login_...
 ```powershell
 cargo build --target wasm32-unknown-unknown --release
 pwsh -File build.ps1 -Package
-# dist/agent2api-wasm-phanthy-0.1.0.zip
-# dist/agent2api-wasm-phanthy-0.1.0-wasm32-unknown-unknown.zip（社区收录命名）
+# dist/agent2api-wasm-phanthy-0.1.1.zip
+# dist/agent2api-wasm-phanthy-0.1.1-wasm32-unknown-unknown.zip（社区收录命名）
 # dist/...zip.sha256
 ```
 
@@ -132,7 +133,7 @@ canonical 拼错、body 二次序列化、请求画像串味或伴随事件对�
 ## 已知限制与风险
 
 - 平台字段按运行平台生成：Windows `win32`、Linux `linux`、macOS `darwin`，设备档案只保留稳定平台/架构信息，不上传额外指纹；
-- 插件没有常驻进程：`task_quality` 按每轮对话事件批次上报，不做桌面端 30 秒空 batch 心跳；`rewards` 仅在查询额度时读取，不做 5 秒轮询；启动埋点 `product_events` 未模拟；
+- 插件没有常驻进程：对话前发送一次 `task_quality` 空 batch 作为准入门槛，不做桌面端 30 秒轮询；`rewards` 仅在查询额度时读取，不做 5 秒轮询；启动埋点 `product_events` 未模拟；
 - 409 是账号级终态，需在官方桌面端解绑，插件不绕过；
 - 上游没有按模型的额度，限制器条件只能落到账号级；
 - 非官方客户端：把个人订阅额度转成对外 API 可能违反服务条款，存在风控与封禁风险，请勿用于重要账号。
