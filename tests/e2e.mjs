@@ -306,6 +306,7 @@ console.log("== conversation（/v1/messages 流式 + 会话复用）");
   const oldClaude = callsOf(mockState())[0].claude;
   host.state.account.secret.baseUrl = BASE_B;
   host.state.account.secret.device = {};
+  host.state.account.secret.expiresAt = 0;
   const switched1 = ask("conv-e2e-a", "切换账号后第一轮");
   check("同对话切换账号后仍可对话", !switched1.error, JSON.stringify(switched1).slice(0, 240));
   const stateB1 = mockStateOn(BASE_B);

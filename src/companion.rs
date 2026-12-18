@@ -6,6 +6,7 @@
 //! `/v1/messages` 响应与当前会话，不能伪造。
 
 use agent2api_wasm_sdk::{json, Error, Result, Value};
+use base64::Engine;
 
 use crate::api;
 use crate::device;
@@ -26,23 +27,52 @@ pub struct TurnReport<'a> {
     pub completed_at_ms: i64,
 }
 
-fn task_quality_meta_body(device: &Value, events: Vec<Value>) -> Value {
+/// 与桌面 sidecar 一致：ownerKey = sha256(JSON.stringify(["task-quality", access_token JWT sub]))。
+/// 服务端按 token.sub 校验 ownerKey；不能用设备/账号哈希自造，否则会 409。
+pub fn owner_key(token: &str) -> Result<String> {
+    let payload = token
+        .split('.')
+        .nth(1)
+        .filter(|part| !part.is_empty())
+        .ok_or_else(|| {
+            Error::http(401, "access_token 不是 JWT，无法生成 task_quality ownerKey")
+                .with_code("observation_identity_unavailable")
+        })?;
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload.trim_end_matches('='))
+        .map_err(|_| {
+            Error::http(401, "access_token payload 解码失败，无法生成 task_quality ownerKey")
+                .with_code("observation_identity_unavailable")
+        })?;
+    let claims: Value = serde_json::from_slice(&decoded).map_err(|_| {
+        Error::http(401, "access_token payload 不是 JSON，无法生成 task_quality ownerKey")
+            .with_code("observation_identity_unavailable")
+    })?;
+    let sub = claims["sub"].as_str().filter(|text| !text.is_empty()).ok_or_else(|| {
+        Error::http(401, "access_token 缺少 sub，无法生成 task_quality ownerKey")
+            .with_code("observation_identity_unavailable")
+    })?;
+    let material = json!(["task-quality", sub]).to_string();
+    Ok(crate::util::sha256_hex(&material))
+}
+
+fn task_quality_meta_body(device: &Value, token: &str, events: Vec<Value>) -> Result<Value> {
     let platform = device["platform"].as_str().unwrap_or("win32");
     let arch = device["arch"].as_str().unwrap_or("x64");
-    json!({
+    Ok(json!({
         "schemaVersion": 1,
         "ruleset": "desktop-session-v1",
-        "ownerKey": device::owner_key(device),
+        "ownerKey": owner_key(token)?,
         "product": "phanthy_work",
         "clientVersion": device::APP_VERSION,
         "clientPlatform": format!("{platform}-{arch}"),
         "installationId": device["installationId"],
         "events": events,
         "collectionGaps": 0
-    })
+    }))
 }
 
-fn task_quality_body(device: &Value, turn: &TurnReport) -> Value {
+fn task_quality_body(device: &Value, token: &str, turn: &TurnReport) -> Result<Value> {
     let session_id = turn.session_id;
     let observed_model = if turn.response_model.is_empty() {
         turn.request_model
@@ -87,7 +117,7 @@ fn task_quality_body(device: &Value, turn: &TurnReport) -> Value {
         "taskId": session_id
     }));
 
-    task_quality_meta_body(device, events)
+    task_quality_meta_body(device, token, events)
 }
 
 fn send_task_quality(secret: &Value, token: &str, body: &Value) -> Result<Value> {
@@ -115,7 +145,7 @@ fn send_task_quality(secret: &Value, token: &str, body: &Value) -> Result<Value>
 /// 对话前预检：发送与桌面端空批次一致的空 events 心跳，HTTP 2xx 且响应
 /// `schemaVersion=1` + `acknowledged` 数组才算成功；失败时调用方必须中止对话。
 pub fn preflight(secret: &Value, token: &str) -> Result<()> {
-    let body = task_quality_meta_body(&secret["device"], Vec::new());
+    let body = task_quality_meta_body(&secret["device"], token, Vec::new())?;
     send_task_quality(secret, token, &body).map(|_| ())
 }
 
@@ -128,8 +158,9 @@ pub fn report_turn(secret: &Value, token: &str, turn: &TurnReport) {
         let _ = api::companion_post(secret, token, USAGE_REQUESTS_PATH, &body);
     }
 
-    let body = task_quality_body(device, turn);
-    let _ = send_task_quality(secret, token, &body);
+    if let Ok(body) = task_quality_body(device, token, turn) {
+        let _ = send_task_quality(secret, token, &body);
+    }
 
     let installation = device["installationId"].as_str().unwrap_or("");
     if !turn.session_id.is_empty() && !installation.is_empty() {

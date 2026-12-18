@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.3
+
+- 修复 `task_quality` 预检在全部账号上返回 HTTP 409：`ownerKey` 改为与官方桌面 sidecar 一致，解码 access token JWT 取 `sub` 后计算 `sha256(JSON.stringify(["task-quality", sub]))`。
+- access token 非 JWT 或缺少 `sub` 时返回 `observation_identity_unavailable` 并中止对话，不发送无效上报。
+- 对话开始刷新凭据后重新读取最新账号 secret，避免旧快照覆盖设备状态。
+- mock/E2E 改为签发带 `sub` 的 JWT，并按官方 ownerKey 公式校验；账号切换用例强制刷新 token 后验证会话隔离。
+
 ## 0.1.2
 
 - 修复同一对话切换账号/设备时复用旧 `claude_session` UUID 的问题：会话状态现在绑定 `installationId` + `accountScope`，任一变化都会生成新的 `x-claude-code-session-id` 并覆盖状态。

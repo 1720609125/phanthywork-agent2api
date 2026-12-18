@@ -167,13 +167,6 @@ pub fn claude_user_id(device: &Value) -> String {
     crate::util::sha256_hex(&format!("phanthy-work-user\0{installation}"))
 }
 
-/// task_quality 的 ownerKey：桌面端用它把同一账号/设备的事件归组。
-pub fn owner_key(device: &Value) -> String {
-    let scope = device["accountScope"].as_str().unwrap_or("");
-    let installation = device["installationId"].as_str().unwrap_or("");
-    crate::util::sha256_hex(&format!("desktop-owner\0{scope}\0{installation}"))
-}
-
 /// 桌面 sidecar 数据面请求头：Bun/1.3.14 + Bearer，不再带 PCL 四件套或指纹头。
 pub fn data_headers(_device: &Value, token: Option<&str>, content_type: Option<&str>) -> Value {
     let mut headers = json!({

@@ -24,8 +24,6 @@ struct TurnSignal {
 }
 
 pub fn conversation(params: &Value) -> Result<Value> {
-    let record = sdk::account()?;
-    let original = record["secret"].clone();
     let body = params["body"].clone();
     if !body.is_object() {
         return Err(Error::http(400, "请求体不是有效的对话负载"));
@@ -35,6 +33,8 @@ pub fn conversation(params: &Value) -> Result<Value> {
         return Err(Error::http(400, "缺少 model"));
     }
     let mut token = crate::account::ensure(false)?;
+    let record = sdk::account()?;
+    let original = record["secret"].clone();
     let mut secret = original.clone();
     // 对话使用桌面推理票 + desktop-inference-v2 证明，请求画像与 PhanthyWork 2.56.1 一致。
     let inference = api::prepare(&mut secret, &original, &token, false)?;

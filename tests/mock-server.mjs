@@ -88,6 +88,16 @@ function checkV1(req, raw, path) {
   return null;
 }
 
+function accessJwt() {
+  const header = b64u(JSON.stringify({ alg: "RS256", typ: "JWT" }));
+  const payload = b64u(JSON.stringify({
+    sub: ACCOUNT_ID,
+    iat: Math.floor(Date.now() / 1000),
+    exp: Math.floor(Date.now() / 1000) + 1800,
+  }));
+  return `${header}.${payload}.${b64u(crypto.randomBytes(16))}`;
+}
+
 function jwt() {
   const header = b64u(JSON.stringify({ alg: "EdDSA", typ: "JWT" }));
   const payload = b64u(JSON.stringify({
@@ -161,7 +171,7 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { failTaskQuality: state.failTaskQuality });
     }
     if (path === "/oauth/token") {
-      return json(res, 200, { access_token: "at_test_123", refresh_token: "rt_next_456", expires_in: 1800, token_type: "Bearer" });
+      return json(res, 200, { access_token: accessJwt(), refresh_token: "rt_next_456", expires_in: 1800, token_type: "Bearer" });
     }
     if (path === "/api/oauth/profile") {
       return json(res, 200, { account: { uuid: ACCOUNT_ID, email: "demo@example.com", name: "Demo" } });
@@ -315,7 +325,8 @@ const server = http.createServer(async (req, res) => {
       const metaProblems = [];
       if (body.schemaVersion !== 1) metaProblems.push("schemaVersion");
       if (body.ruleset !== "desktop-session-v1") metaProblems.push("ruleset");
-      if (!/^[0-9a-f]{64}$/.test(body.ownerKey || "")) metaProblems.push("ownerKey");
+      const expectedOwnerKey = crypto.createHash("sha256").update(JSON.stringify(["task-quality", ACCOUNT_ID])).digest("hex");
+      if (body.ownerKey !== expectedOwnerKey) metaProblems.push("ownerKey 与 access_token.sub 不匹配");
       if (body.product !== "phanthy_work") metaProblems.push("product");
       if (body.clientVersion !== "2.56.1") metaProblems.push("clientVersion");
       if (body.clientPlatform !== "win32-x64") metaProblems.push("clientPlatform");
