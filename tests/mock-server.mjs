@@ -22,6 +22,7 @@ const state = {
   devicePk: null,
   inferencePk: null,
   installationId: null,
+  observationInstallationId: null,
   claimed: false,
   bills: [],
   v1Checked: 0,
@@ -307,7 +308,7 @@ const server = http.createServer(async (req, res) => {
       if (!state.chatCalls.some((call) => call.claude === sessionId)) {
         state.failures.push(`response_feedback sessionId 未在对话中出现: ${sessionId}`);
       }
-      if (!state.installationId || installationId !== state.installationId) {
+      if (!state.observationInstallationId || installationId !== state.observationInstallationId) {
         state.failures.push(`response_feedback installationId 不匹配: ${installationId}`);
       }
       state.feedbackChecked += 1;
@@ -330,7 +331,14 @@ const server = http.createServer(async (req, res) => {
       if (body.product !== "phanthy_work") metaProblems.push("product");
       if (body.clientVersion !== "2.56.1") metaProblems.push("clientVersion");
       if (body.clientPlatform !== "win32-x64") metaProblems.push("clientPlatform");
-      if (!state.installationId || body.installationId !== state.installationId) metaProblems.push("installationId");
+      const uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+      if (!uuidV4.test(body.installationId || "")) {
+        metaProblems.push("installationId 非独立 UUIDv4");
+      } else {
+        if (body.installationId === state.installationId) metaProblems.push("installationId 与签名 di_ 安装 ID 相同");
+        if (state.observationInstallationId && body.installationId !== state.observationInstallationId) metaProblems.push("task_quality observationInstallationId 不一致");
+        if (!state.observationInstallationId) state.observationInstallationId = body.installationId;
+      }
       if (body.collectionGaps !== 0) metaProblems.push("collectionGaps");
       const events = Array.isArray(body.events) ? body.events : [];
       if (!events.length) {
@@ -338,6 +346,10 @@ const server = http.createServer(async (req, res) => {
         state.taskQualityPreflights += 1;
         state.taskQualityChecked += 1;
         return json(res, 200, { schemaVersion: 1, acknowledged: [], collectionGaps: 0 });
+      }
+      const eventIds = events.map((event) => String(event.id || ""));
+      if (eventIds.some((id, index) => index > 0 && eventIds[index - 1] > id)) {
+        metaProblems.push("events 未按 event.id 升序排列");
       }
       const types = events.map((event) => event.type);
       for (const required of ["submitted", "request_observed", "execution_completed"]) {
@@ -447,6 +459,7 @@ const server = http.createServer(async (req, res) => {
     if (path === "/__state") {
       return json(res, 200, {
         installationId: state.installationId,
+        observationInstallationId: state.observationInstallationId,
         failures: state.failures,
         v1Checked: state.v1Checked,
         proofChecked: state.proofChecked,

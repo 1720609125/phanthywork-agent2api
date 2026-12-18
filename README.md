@@ -2,12 +2,12 @@
 
 把 `code.phanthy.com` 接进 [Agent2API](https://github.com/aimod-cc/Agent2API)。Rust → `wasm32-unknown-unknown`，单文件约 510 KB，纯 HTTP，不需要本机回环或 sidecar 进程。
 
-当前版本：**0.1.3**（`pack.json` / `Cargo.toml` 同步）。
+当前版本：**0.1.4**（`pack.json` / `Cargo.toml` 同步）。
 
 ## 安装
 
-1. 导入 `agent2api-wasm-phanthy-0.1.3-wasm32-unknown-unknown.zip`（Releases 发布后为同名资产），在 Agent2API「插件」里导入；
-2. 或本地构建后导入 `dist/agent2api-wasm-phanthy-0.1.3-wasm32-unknown-unknown.zip`。
+1. 导入 `agent2api-wasm-phanthy-0.1.4-wasm32-unknown-unknown.zip`（Releases 发布后为同名资产），在 Agent2API「插件」里导入；
+2. 或本地构建后导入 `dist/agent2api-wasm-phanthy-0.1.4-wasm32-unknown-unknown.zip`。
 
 包内结构：`pack.json`、`wasm.json`、`phanthy.wasm`、`assets/logo.png`、`README.md`、`LICENSE`。
 
@@ -99,8 +99,8 @@ https://code.phanthy.com/oauth/code/success?code=...&state=login_...
 ```powershell
 cargo build --target wasm32-unknown-unknown --release
 pwsh -File build.ps1 -Package
-# dist/agent2api-wasm-phanthy-0.1.3.zip
-# dist/agent2api-wasm-phanthy-0.1.3-wasm32-unknown-unknown.zip（社区收录命名）
+# dist/agent2api-wasm-phanthy-0.1.4.zip
+# dist/agent2api-wasm-phanthy-0.1.4-wasm32-unknown-unknown.zip（社区收录命名）
 # dist/...zip.sha256
 ```
 

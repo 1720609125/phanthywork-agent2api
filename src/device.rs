@@ -72,6 +72,15 @@ pub fn ensure_device(device: &mut Value) -> Result<()> {
     set_default(device, "platform", &platform);
     set_default(device, "arch", &arch);
     set_default(device, "osRelease", &os_release);
+    // 官方网页端用独立 localStorage UUID 作为 task_quality / response_feedback 的 installationId，
+    // 与签名接口使用的 di_ 安装 ID 不是同一个值。
+    if device["observationInstallationId"]
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .is_none()
+    {
+        device["observationInstallationId"] = json!(crate::util::random_uuid()?);
+    }
     if device["ip"].as_str().filter(|text| !text.trim().is_empty()).is_none() {
         let parts = random_bytes(2)?;
         device["ip"] = json!(format!(

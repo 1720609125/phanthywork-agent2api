@@ -56,6 +56,15 @@ pub fn owner_key(token: &str) -> Result<String> {
     Ok(crate::util::sha256_hex(&material))
 }
 
+fn observation_installation_id(device: &Value) -> String {
+    device["observationInstallationId"]
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .or_else(|| device["installationId"].as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
 fn task_quality_meta_body(device: &Value, token: &str, events: Vec<Value>) -> Result<Value> {
     let platform = device["platform"].as_str().unwrap_or("win32");
     let arch = device["arch"].as_str().unwrap_or("x64");
@@ -66,7 +75,7 @@ fn task_quality_meta_body(device: &Value, token: &str, events: Vec<Value>) -> Re
         "product": "phanthy_work",
         "clientVersion": device::APP_VERSION,
         "clientPlatform": format!("{platform}-{arch}"),
-        "installationId": device["installationId"],
+        "installationId": observation_installation_id(device),
         "events": events,
         "collectionGaps": 0
     }))
@@ -117,6 +126,14 @@ fn task_quality_body(device: &Value, token: &str, turn: &TurnReport) -> Result<V
         "taskId": session_id
     }));
 
+    // 官方前端从 IndexedDB partition 索引读取待发送事件，顺序按 event.id 升序。
+    events.sort_by(|left, right| {
+        left["id"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(right["id"].as_str().unwrap_or(""))
+    });
+
     task_quality_meta_body(device, token, events)
 }
 
@@ -162,12 +179,12 @@ pub fn report_turn(secret: &Value, token: &str, turn: &TurnReport) {
         let _ = send_task_quality(secret, token, &body);
     }
 
-    let installation = device["installationId"].as_str().unwrap_or("");
+    let installation = observation_installation_id(device);
     if !turn.session_id.is_empty() && !installation.is_empty() {
         let query = format!(
             "?sessionId={}&installationId={}",
             form_encode(turn.session_id),
-            form_encode(installation)
+            form_encode(&installation)
         );
         let _ = api::companion_get(secret, token, RESPONSE_FEEDBACK_PATH, &query);
     }

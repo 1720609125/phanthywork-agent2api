@@ -204,9 +204,10 @@ pub fn prepare(
 ) -> Result<String> {
     let _lock = sdk::AccountLock::acquire()?;
     let mut device = secret["device"].clone();
+    let before = device.clone();
     device::ensure_device(&mut device)?;
     device::ensure_keys(&mut device)?;
-    let mut dirty = false;
+    let mut dirty = device != before;
 
     if device["accountScope"]
         .as_str()

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.4
+
+- `task_quality` / `response_feedback` 的 `installationId` 改为独立的持久化 UUID，对应官方前端 `phanthy-feedback-installation-id`；签名接口与设备注册继续使用 `di_` 安装 ID，两者不再混用。
+- `task_quality` 完整批次事件按 `event.id` 升序发送，对齐官方前端 IndexedDB partition 索引读取顺序。
+- `api::prepare` 以变更前设备快照判断 dirty，确保新增的设备字段（如独立观测 UUID）能落盘持久化。
+- mock / E2E 新增独立 UUID、feedback 一致性与事件排序校验。
+
 ## 0.1.3
 
 - 修复 `task_quality` 预检在全部账号上返回 HTTP 409：`ownerKey` 改为与官方桌面 sidecar 一致，解码 access token JWT 取 `sub` 后计算 `sha256(JSON.stringify(["task-quality", sub]))`。

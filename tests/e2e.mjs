@@ -311,7 +311,7 @@ console.log("== conversation（/v1/messages 流式 + 会话复用）");
   check("同对话切换账号后仍可对话", !switched1.error, JSON.stringify(switched1).slice(0, 240));
   const stateB1 = mockStateOn(BASE_B);
   check("切换账号后的会话 UUID 与旧账号不同", stateB1.chatCalls.length === 1 && stateB1.chatCalls[0].claude !== oldClaude, JSON.stringify({ oldClaude, newClaude: stateB1.chatCalls[0]?.claude }));
-  check("切换账号后的 task_quality 用新会话且校验通过", stateB1.failures.length === 0 && stateB1.taskQualityBatches.length === 1 && stateB1.taskQualityBatches[0].installationId === stateB1.installationId && stateB1.taskQualityBatches[0].events.every((event) => event.sessionId === stateB1.chatCalls[0].claude), JSON.stringify({ failures: stateB1.failures, batches: stateB1.taskQualityBatches.length, installationId: stateB1.installationId, batchInstallation: stateB1.taskQualityBatches[0]?.installationId, chatSession: stateB1.chatCalls[0]?.claude, eventSessions: (stateB1.taskQualityBatches[0]?.events || []).map((event) => event.sessionId) }));
+  check("切换账号后的 task_quality 用新会话且校验通过", stateB1.failures.length === 0 && stateB1.taskQualityBatches.length === 1 && stateB1.taskQualityBatches[0].installationId === stateB1.observationInstallationId && stateB1.taskQualityBatches[0].installationId !== stateB1.installationId && stateB1.taskQualityBatches[0].events.every((event) => event.sessionId === stateB1.chatCalls[0].claude), JSON.stringify({ failures: stateB1.failures, batches: stateB1.taskQualityBatches.length, observationInstallationId: stateB1.observationInstallationId, signedInstallationId: stateB1.installationId, batchInstallation: stateB1.taskQualityBatches[0]?.installationId, chatSession: stateB1.chatCalls[0]?.claude, eventSessions: (stateB1.taskQualityBatches[0]?.events || []).map((event) => event.sessionId) }));
   const switched2 = ask("conv-e2e-a", "切换账号后第二轮");
   const stateB2 = mockStateOn(BASE_B);
   check("切换账号后同账号内继续复用新会话", !switched2.error && stateB2.chatCalls.length === 2 && stateB2.chatCalls[0].claude === stateB2.chatCalls[1].claude, JSON.stringify(stateB2.chatCalls.map((call) => call.claude)));
@@ -365,6 +365,17 @@ console.log("== mock 侧校验");
     return ids.length === 1 && calls.some((call) => call.requestId === ids[0]);
   }), JSON.stringify(batches.map((batch) => (batch.events || []).filter((event) => event.requestId).map((event) => event.requestId))));
   check("response_feedback 拉取 5 次", state.feedbackChecked === 5, String(state.feedbackChecked));
+  check(
+    "task_quality/feedback 使用独立 UUID installationId，且 events 按官方顺序",
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(state.observationInstallationId || "")
+      && state.observationInstallationId !== state.installationId
+      && state.feedbackPulls.every((item) => item.installationId === state.observationInstallationId)
+      && batches.every((batch) => {
+        const ids = (batch.events || []).map((event) => String(event.id || ""));
+        return ids.every((id, index) => index === 0 || ids[index - 1] <= id);
+      }),
+    JSON.stringify({ observationInstallationId: state.observationInstallationId, signedInstallationId: state.installationId, feedback: state.feedbackPulls, eventIds: batches.map((batch) => (batch.events || []).map((event) => event.id)) }),
+  );
   const hasBun = (path) => state.requests.some((item) => item.path === path && item.ua === "Bun/1.3.14");
   check("换票/资料/模型/额度/奖励统一 Bun/1.3.14", [
     "/oauth/token",
