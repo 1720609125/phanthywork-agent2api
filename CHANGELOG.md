@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.2
+
+- 修复同一对话切换账号/设备时复用旧 `claude_session` UUID 的问题：会话状态现在绑定 `installationId` + `accountScope`，任一变化都会生成新的 `x-claude-code-session-id` 并覆盖状态。
+- 旧版未带绑定字段的会话状态会被视为不匹配，首次对话自动迁移为新 UUID + 绑定信息。
+- 新增 E2E：同一对话切换到另一个账号/设备后，`task_quality.sessionId` 与新的 `/v1/messages` 会话一致，且同账号内后续轮次继续复用新会话。
+
 ## 0.1.1
 
 - 对话前强制预检 `POST /api/phanthy_code/task_quality`：发送与桌面端空批次一致的空 `events` 心跳，必须 HTTP 2xx 且响应包含 `schemaVersion: 1` 与 `acknowledged` 数组。

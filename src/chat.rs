@@ -47,7 +47,7 @@ pub fn conversation(params: &Value) -> Result<Value> {
         }
     }
     let claude_session = match conversation_key(params, &body) {
-        Some(key) => claude_session(&key)?,
+        Some(key) => claude_session(&key, &secret["device"])?,
         None => random_uuid()?,
     };
     let turn_id = random_uuid()?;
@@ -111,15 +111,19 @@ fn conversation_key(params: &Value, body: &Value) -> Option<String> {
     Some(format!("f:{}", &digest[..32]))
 }
 
-/// 每个会话固定一个 Claude Code 会话 UUID（沿用状态键与 schema，
-/// 旧状态里已保存的 `claude` 值继续复用）。存在宿主 conversation 状态里，24h TTL。
-fn claude_session(key: &str) -> Result<String> {
+/// 每个会话固定一个 Claude Code 会话 UUID，但必须绑定当前账号/设备：
+/// 状态里记录 `installationId` 与 `accountScope`，任一变化（同对话切账号或重登换设备）
+/// 都重新生成 UUID，避免旧账号的 sessionId 串到新账号的 task_quality 上报。
+/// 旧状态没有绑定字段时同样视为不匹配，直接覆盖为带绑定的新状态。24h TTL。
+fn claude_session(key: &str, device: &Value) -> Result<String> {
+    let installation = device["installationId"].as_str().unwrap_or("");
+    let account_scope = device["accountScope"].as_str().unwrap_or("");
     let fresh = || -> Result<String> { random_uuid() };
     let snap = match sdk::state::conversation_get(key, SESSION_STATE_KEY, SESSION_STATE_SCHEMA) {
         Ok(snap) => snap,
         Err(_) => return fresh(),
     };
-    if let Some(session) = existing_session(&snap) {
+    if let Some(session) = existing_session(&snap, installation, account_scope) {
         let _ = sdk::state::conversation_compare_exchange(
             key,
             SESSION_STATE_KEY,
@@ -131,7 +135,11 @@ fn claude_session(key: &str) -> Result<String> {
         return Ok(session);
     }
     let session = random_uuid()?;
-    let value = json!({ "claude": session });
+    let value = json!({
+        "claude": session,
+        "installationId": installation,
+        "accountScope": account_scope
+    });
     if sdk::state::conversation_compare_exchange(
         key,
         SESSION_STATE_KEY,
@@ -144,17 +152,26 @@ fn claude_session(key: &str) -> Result<String> {
     {
         return Ok(session);
     }
-    // 并发首轮：另一个请求先写入了，优先用它的。
+    // 并发首轮：另一个请求先写入了，只有绑定一致才复用它。
     if let Ok(latest) = sdk::state::conversation_get(key, SESSION_STATE_KEY, SESSION_STATE_SCHEMA) {
-        if let Some(session) = existing_session(&latest) {
+        if let Some(session) = existing_session(&latest, installation, account_scope) {
             return Ok(session);
         }
     }
     Ok(session)
 }
 
-fn existing_session(snap: &sdk::state::Snapshot) -> Option<String> {
-    if !snap.compatible {
+fn existing_session(
+    snap: &sdk::state::Snapshot,
+    installation: &str,
+    account_scope: &str,
+) -> Option<String> {
+    if !snap.compatible || installation.is_empty() || account_scope.is_empty() {
+        return None;
+    }
+    if snap.value["installationId"].as_str() != Some(installation)
+        || snap.value["accountScope"].as_str() != Some(account_scope)
+    {
         return None;
     }
     snap.value["claude"]

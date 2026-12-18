@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
+import net from "node:net";
 import { spawn, execFileSync } from "node:child_process";
 
 const WASM = process.argv[2] || "target/wasm32-unknown-unknown/release/agent2api_wasm_phanthy.wasm";
@@ -283,6 +284,46 @@ console.log("== conversation（/v1/messages 流式 + 会话复用）");
   check("预检失败没有发出 /v1/messages", after.chatCalls.length === before.chatCalls.length, JSON.stringify({ before: before.chatCalls.length, after: after.chatCalls.length }));
   check("预检失败计数 +1", after.taskQualityRejected === before.taskQualityRejected + 1, JSON.stringify({ before: before.taskQualityRejected, after: after.taskQualityRejected }));
   control(false);
+
+  // 同一对话切到另一个账号/设备：必须换新 claude_session，不能把旧 sessionId 带进新账号的 task_quality。
+  const PORT_B = await new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.once("error", reject);
+    probe.listen(0, "127.0.0.1", () => {
+      const port = probe.address().port;
+      probe.close(() => resolve(port));
+    });
+  });
+  const BASE_B = `http://127.0.0.1:${PORT_B}`;
+  const mockB = spawn(process.execPath, ["tests/mock-server.mjs", String(PORT_B), "acct-2"], { stdio: ["ignore", "pipe", "inherit"] });
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("mock B 启动超时")), 5000);
+    mockB.stdout.on("data", (chunk) => {
+      if (String(chunk).includes("mock upstream")) { clearTimeout(timer); resolve(); }
+    });
+    mockB.once("exit", (code) => { clearTimeout(timer); reject(new Error(`mock B 异常退出: ${code}`)); });
+  });
+  const oldClaude = callsOf(mockState())[0].claude;
+  host.state.account.secret.baseUrl = BASE_B;
+  host.state.account.secret.device = {};
+  const switched1 = ask("conv-e2e-a", "切换账号后第一轮");
+  check("同对话切换账号后仍可对话", !switched1.error, JSON.stringify(switched1).slice(0, 240));
+  const stateB1 = mockStateOn(BASE_B);
+  check("切换账号后的会话 UUID 与旧账号不同", stateB1.chatCalls.length === 1 && stateB1.chatCalls[0].claude !== oldClaude, JSON.stringify({ oldClaude, newClaude: stateB1.chatCalls[0]?.claude }));
+  check("切换账号后的 task_quality 用新会话且校验通过", stateB1.failures.length === 0 && stateB1.taskQualityBatches.length === 1 && stateB1.taskQualityBatches[0].installationId === stateB1.installationId && stateB1.taskQualityBatches[0].events.every((event) => event.sessionId === stateB1.chatCalls[0].claude), JSON.stringify({ failures: stateB1.failures, batches: stateB1.taskQualityBatches.length, installationId: stateB1.installationId, batchInstallation: stateB1.taskQualityBatches[0]?.installationId, chatSession: stateB1.chatCalls[0]?.claude, eventSessions: (stateB1.taskQualityBatches[0]?.events || []).map((event) => event.sessionId) }));
+  const switched2 = ask("conv-e2e-a", "切换账号后第二轮");
+  const stateB2 = mockStateOn(BASE_B);
+  check("切换账号后同账号内继续复用新会话", !switched2.error && stateB2.chatCalls.length === 2 && stateB2.chatCalls[0].claude === stateB2.chatCalls[1].claude, JSON.stringify(stateB2.chatCalls.map((call) => call.claude)));
+  check("切换账号后的 mock 校验无失败", stateB2.failures.length === 0, JSON.stringify(stateB2.failures));
+  mockB.kill();
+}
+
+function callsOf(state) {
+  return state.chatCalls || [];
+}
+
+function mockStateOn(base) {
+  return JSON.parse(curl({ method: "GET", url: `${base}/__state`, headers: {} }).data.toString("utf8"));
 }
 
 console.log("== mock 侧校验");

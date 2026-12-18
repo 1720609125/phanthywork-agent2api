@@ -2,12 +2,12 @@
 
 把 `code.phanthy.com` 接进 [Agent2API](https://github.com/aimod-cc/Agent2API)。Rust → `wasm32-unknown-unknown`，单文件约 510 KB，纯 HTTP，不需要本机回环或 sidecar 进程。
 
-当前版本：**0.1.1**（`pack.json` / `Cargo.toml` 同步）。
+当前版本：**0.1.2**（`pack.json` / `Cargo.toml` 同步）。
 
 ## 安装
 
-1. 导入 `agent2api-wasm-phanthy-0.1.1-wasm32-unknown-unknown.zip`（Releases 发布后为同名资产），在 Agent2API「插件」里导入；
-2. 或本地构建后导入 `dist/agent2api-wasm-phanthy-0.1.1-wasm32-unknown-unknown.zip`。
+1. 导入 `agent2api-wasm-phanthy-0.1.2-wasm32-unknown-unknown.zip`（Releases 发布后为同名资产），在 Agent2API「插件」里导入；
+2. 或本地构建后导入 `dist/agent2api-wasm-phanthy-0.1.2-wasm32-unknown-unknown.zip`。
 
 包内结构：`pack.json`、`wasm.json`、`phanthy.wasm`、`assets/logo.png`、`README.md`、`LICENSE`。
 
@@ -60,7 +60,7 @@ https://gitee.com/agentmax/agent2api-plugin-source/raw/master/catalog.json
 
 `desktop-inference-v2` 的 canonical 仍为十二段，path 固定 `/v1/messages`（不含 `?beta=true`）；proof 用注册设备的 `inferenceSk` 签名。
 
-会话 ID 复用：同一对话多轮请求固定同一个 `x-claude-code-session-id`，新对话重新生成；不发送 `x-phanthy-session` / `x-phanthy-request` / `x-phanthy-client`。会话键优先取宿主传入的 `session`，没有时用首条 system/developer + 首条 user 消息哈希兜底；保存在宿主 conversation 状态（schema=1，24h TTL）。
+会话 ID 复用：同一对话多轮请求固定同一个 `x-claude-code-session-id`，新对话重新生成；不发送 `x-phanthy-session` / `x-phanthy-request` / `x-phanthy-client`。会话键优先取宿主传入的 `session`，没有时用首条 system/developer + 首条 user 消息哈希兜底；保存在宿主 conversation 状态（schema=1，24h TTL），并绑定当前 `installationId` + `accountScope`——同一对话切换账号或设备变化时自动生成新 UUID，避免旧 sessionId 串入新账号的 `task_quality`；旧版无绑定字段的状态首次读取会迁移为新 UUID。
 
 伴随上报（对话前先做准入门槛，对话后 best-effort 上报）：
 
@@ -99,8 +99,8 @@ https://code.phanthy.com/oauth/code/success?code=...&state=login_...
 ```powershell
 cargo build --target wasm32-unknown-unknown --release
 pwsh -File build.ps1 -Package
-# dist/agent2api-wasm-phanthy-0.1.1.zip
-# dist/agent2api-wasm-phanthy-0.1.1-wasm32-unknown-unknown.zip（社区收录命名）
+# dist/agent2api-wasm-phanthy-0.1.2.zip
+# dist/agent2api-wasm-phanthy-0.1.2-wasm32-unknown-unknown.zip（社区收录命名）
 # dist/...zip.sha256
 ```
 

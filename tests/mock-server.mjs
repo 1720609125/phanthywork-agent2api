@@ -4,6 +4,7 @@ import http from "node:http";
 import crypto from "node:crypto";
 
 const port = Number(process.argv[2] || 8899);
+const ACCOUNT_ID = process.argv[3] || "acct-1";
 const DESKTOP_BETA =
   "claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27,mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13,effort-2025-11-24,thinking-display-updates-2026-08-18";
 const FORBIDDEN_PCL_HEADERS = [
@@ -91,7 +92,7 @@ function jwt() {
   const header = b64u(JSON.stringify({ alg: "EdDSA", typ: "JWT" }));
   const payload = b64u(JSON.stringify({
     exp: Math.floor(Date.now() / 1000) + 3600,
-    sub: "acct-1",
+    sub: ACCOUNT_ID,
     proof_version: 2,
     inference_public_key: state.inferencePk,
     installation_id: state.installationId,
@@ -163,7 +164,7 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { access_token: "at_test_123", refresh_token: "rt_next_456", expires_in: 1800, token_type: "Bearer" });
     }
     if (path === "/api/oauth/profile") {
-      return json(res, 200, { account: { uuid: "acct-1", email: "demo@example.com", name: "Demo" } });
+      return json(res, 200, { account: { uuid: ACCOUNT_ID, email: "demo@example.com", name: "Demo" } });
     }
     if (path === "/api/oauth/desktop-installations/register") {
       state.identityPk = body.public_key;
@@ -177,7 +178,7 @@ const server = http.createServer(async (req, res) => {
       }
       const canonical = [
         "desktop-device-v1",
-        "acct-1",
+        ACCOUNT_ID,
         installation,
         body.public_key,
         body.inference_public_key,
@@ -434,6 +435,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (path === "/__state") {
       return json(res, 200, {
+        installationId: state.installationId,
         failures: state.failures,
         v1Checked: state.v1Checked,
         proofChecked: state.proofChecked,
