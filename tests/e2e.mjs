@@ -179,6 +179,12 @@ const account = {
 };
 const host = new Host(account);
 
+console.log("== provider.info");
+{
+  const reply = host.call("provider.info");
+  check("目录刷新声明使用账号上下文", reply.result?.capabilities?.refresh_uses_account === true, JSON.stringify(reply.result?.capabilities));
+}
+
 console.log("== models.refresh");
 {
   const reply = host.call("models.refresh");

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.5
+
+- 修复“未使用账号”刷新模型列表失败：能力声明 `refresh_uses_account` 改为 `true`，宿主会在目录刷新时自动选择维护账号并向插件授予账号上下文。
+- `models.refresh` 现在可以正常读取账号、续期凭据并调用 `/api/phanthy_code/models` 写回模型目录；不会再因 `account.get` 被宿主以 403 `forbidden` 拒绝而报“当前操作未被主程序授予账号上下文”。
+- 新增元数据校验，确保 `refresh_uses_account` 声明为 `true`。
+
 ## 0.1.4
 
 - `task_quality` / `response_feedback` 的 `installationId` 改为独立的持久化 UUID，对应官方前端 `phanthy-feedback-installation-id`；签名接口与设备注册继续使用 `di_` 安装 ID，两者不再混用。

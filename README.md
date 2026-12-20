@@ -2,12 +2,12 @@
 
 把 `code.phanthy.com` 接进 [Agent2API](https://github.com/aimod-cc/Agent2API)。Rust → `wasm32-unknown-unknown`，单文件约 510 KB，纯 HTTP，不需要本机回环或 sidecar 进程。
 
-当前版本：**0.1.4**（`pack.json` / `Cargo.toml` 同步）。
+当前版本：**0.1.5**（`pack.json` / `Cargo.toml` 同步）。
 
 ## 安装
 
-1. 导入 `agent2api-wasm-phanthy-0.1.4-wasm32-unknown-unknown.zip`（Releases 发布后为同名资产），在 Agent2API「插件」里导入；
-2. 或本地构建后导入 `dist/agent2api-wasm-phanthy-0.1.4-wasm32-unknown-unknown.zip`。
+1. 导入 `agent2api-wasm-phanthy-0.1.5-wasm32-unknown-unknown.zip`（Releases 发布后为同名资产），在 Agent2API「插件」里导入；
+2. 或本地构建后导入 `dist/agent2api-wasm-phanthy-0.1.5-wasm32-unknown-unknown.zip`。
 
 包内结构：`pack.json`、`wasm.json`、`phanthy.wasm`、`assets/logo.png`、`README.md`、`LICENSE`。
 
@@ -29,7 +29,7 @@ https://gitee.com/agentmax/agent2api-plugin-source/raw/master/catalog.json
 | 手动凭据 | 粘贴 `refresh_token` 或整个 `credentials.json` 内容 |
 | 对话 | 纯 PhanthyWork 2.56.1 桌面画像：`POST /v1/messages?beta=true`，Claude Code 2.1.346 内核 UA/请求头/请求体 + `desktop-inference-v2` 证明；401 刷新一次；同一会话复用 `x-claude-code-session-id`（24h TTL），新会话换新 |
 | 伴随上报 | 对话前预检 `task_quality`（空 events 心跳，HTTP 2xx + `schemaVersion:1` + `acknowledged` 才放行）；对话结束后 best-effort 上报：`/api/oauth/usage/requests`（真实响应头 `request-id`）、`/api/phanthy_code/task_quality`（`submitted` / `request_observed`（真实 requestId 与模型）/ `execution_completed`）、`/api/phanthy_code/response_feedback` |
-| 模型目录 | `GET /api/phanthy_code/models`，`phanthy/` 前缀原样保留 |
+| 模型目录 | `GET /api/phanthy_code/models`，`phanthy/` 前缀原样保留；刷新时声明 `refresh_uses_account: true`，由宿主授予维护账号上下文 |
 | 额度 | 钱包积分 + 套餐/奖励拆分 + 用量窗口，输出宿主认识的 `available` / `totalLeft` / `planLeft` / `bonusLeft`、`windows[]`、`credits[]`、`quotaSources[]` |
 | 限制器 | `quotaSources` 提供账号余额与各时间窗（`5h` 滚动、`daily`、`weekly`、`monthly`）读数，宿主可直接配条件 |
 | 每日签到 | 先查账单判断今天是否已领 → `daily:<installationId>:<server_date>` 幂等领取 → 用前后账单差核对积分；`409` 视为已完成 |
@@ -99,8 +99,8 @@ https://code.phanthy.com/oauth/code/success?code=...&state=login_...
 ```powershell
 cargo build --target wasm32-unknown-unknown --release
 pwsh -File build.ps1 -Package
-# dist/agent2api-wasm-phanthy-0.1.4.zip
-# dist/agent2api-wasm-phanthy-0.1.4-wasm32-unknown-unknown.zip（社区收录命名）
+# dist/agent2api-wasm-phanthy-0.1.5.zip
+# dist/agent2api-wasm-phanthy-0.1.5-wasm32-unknown-unknown.zip（社区收录命名）
 # dist/...zip.sha256
 ```
 
