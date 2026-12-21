@@ -63,6 +63,18 @@ pub fn random_uuid() -> Result<String> {
     ))
 }
 
+/// 新版内核 `phanthy-codeo` 的会话 ID：`ses_` + 26 个 base62 字符（与 codeo 生成的形态一致）。
+pub fn random_codeo_session() -> Result<String> {
+    const ALPHABET: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let bytes = random_bytes(26)?;
+    let mut out = String::with_capacity(30);
+    out.push_str("ses_");
+    for byte in bytes {
+        out.push(ALPHABET[(byte as usize) % ALPHABET.len()] as char);
+    }
+    Ok(out)
+}
+
 /// 毫秒时间戳 → ISO 8601（UTC，秒级），不依赖 chrono 的 clock 特性。
 pub fn iso8601(ms: i64) -> String {
     let seconds = ms.div_euclid(1000);

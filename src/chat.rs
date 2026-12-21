@@ -1,4 +1,4 @@
-//! 对话：按 PhanthyWork 桌面客户端画像请求 `/v1/messages?beta=true`，
+//! 对话：按 PhanthyWork 新版内核 `phanthy-codeo 0.2.21` 画像请求 `/v1/messages`，
 //! 解析上游 SSE 改写为 OpenAI Chat 分片，并在结束后补发桌面伴随上报。
 
 use agent2api_wasm_sdk::{self as sdk, http, json, Result, Value};
@@ -7,15 +7,15 @@ use agent2api_wasm_sdk::Error;
 use crate::api;
 use crate::companion::{self, TurnReport};
 use crate::device;
-use crate::util::{pick_num, pick_str, random_hex, random_uuid};
+use crate::util::{pick_num, pick_str, random_codeo_session, random_hex, random_uuid};
 
 const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 1024 * 1024;
 const SESSION_STATE_KEY: &str = "session";
-const SESSION_STATE_SCHEMA: u32 = 1;
+const SESSION_STATE_SCHEMA: u32 = 2;
 const SESSION_TTL_MS: i64 = 86_400_000;
 const MESSAGES_PATH: &str = "/v1/messages";
-const MESSAGES_URL: &str = "/v1/messages?beta=true";
+const CODEO_MAX_OUTPUT_TOKENS: i64 = 128_000;
 
 struct TurnSignal {
     request_id: String,
@@ -46,21 +46,21 @@ pub fn conversation(params: &Value) -> Result<Value> {
             return Err(error);
         }
     }
-    let claude_session = match conversation_key(params, &body) {
-        Some(key) => claude_session(&key, &secret["device"])?,
-        None => random_uuid()?,
+    let codeo_session = match conversation_key(params, &body) {
+        Some(key) => codeo_session(&key, &secret["device"])?,
+        None => random_codeo_session()?,
     };
     let turn_id = random_uuid()?;
     let submitted_at_ms = sdk::now();
 
-    let signal = attempt(&secret, &mut token, &inference, &body, &model, &claude_session)?;
+    let signal = attempt(&secret, &mut token, &inference, &body, &model, &codeo_session)?;
     let completed_at_ms = sdk::now();
 
     companion::report_turn(
         &secret,
         &token,
         &TurnReport {
-            session_id: &claude_session,
+            session_id: &codeo_session,
             turn_id: &turn_id,
             submitted_at_ms,
             request_id: &signal.request_id,
@@ -111,14 +111,14 @@ fn conversation_key(params: &Value, body: &Value) -> Option<String> {
     Some(format!("f:{}", &digest[..32]))
 }
 
-/// 每个会话固定一个 Claude Code 会话 UUID，但必须绑定当前账号/设备：
-/// 状态里记录 `installationId` 与 `accountScope`，任一变化（同对话切账号或重登换设备）
-/// 都重新生成 UUID，避免旧账号的 sessionId 串到新账号的 task_quality 上报。
-/// 旧状态没有绑定字段时同样视为不匹配，直接覆盖为带绑定的新状态。24h TTL。
-fn claude_session(key: &str, device: &Value) -> Result<String> {
+/// 每个会话固定一个新版 codeo 会话 ID（`ses_` + 26 base62），并绑定当前账号/设备：
+/// 状态记录 `installationId` 与 `accountScope`，任一变化都重新生成，
+/// 避免旧账号的会话 ID 串到新账号的 /v1/messages 请求和 task_quality 上报。
+/// 旧版 UUID 状态（schema 1）视为不兼容，自动换新。24h TTL。
+fn codeo_session(key: &str, device: &Value) -> Result<String> {
     let installation = device["installationId"].as_str().unwrap_or("");
     let account_scope = device["accountScope"].as_str().unwrap_or("");
-    let fresh = || -> Result<String> { random_uuid() };
+    let fresh = || -> Result<String> { random_codeo_session() };
     let snap = match sdk::state::conversation_get(key, SESSION_STATE_KEY, SESSION_STATE_SCHEMA) {
         Ok(snap) => snap,
         Err(_) => return fresh(),
@@ -134,9 +134,9 @@ fn claude_session(key: &str, device: &Value) -> Result<String> {
         );
         return Ok(session);
     }
-    let session = random_uuid()?;
+    let session = random_codeo_session()?;
     let value = json!({
-        "claude": session,
+        "codeo": session,
         "installationId": installation,
         "accountScope": account_scope
     });
@@ -174,14 +174,16 @@ fn existing_session(
     {
         return None;
     }
-    snap.value["claude"]
+    snap.value["codeo"]
         .as_str()
-        .filter(|text| is_uuid(text))
+        .filter(|text| is_codeo_session(text))
         .map(str::to_string)
 }
 
-fn is_uuid(text: &str) -> bool {
-    text.len() == 36 && text.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+fn is_codeo_session(text: &str) -> bool {
+    text.len() == 30
+        && text.starts_with("ses_")
+        && text[4..].chars().all(|c| c.is_ascii_alphanumeric())
 }
 
 fn header_value(headers: &Value, name: &str) -> String {
@@ -206,13 +208,15 @@ fn attempt(
     inference: &str,
     source: &Value,
     model: &str,
-    claude_session: &str,
+    codeo_session: &str,
 ) -> Result<TurnSignal> {
     let mut retried_auth = false;
     loop {
-        let request_body = build_body(source, model, &secret["device"], claude_session)?;
+        let request_body = build_body(source, model, codeo_session)?;
         let text = request_body.to_string();
-        let mut headers = device::chat_headers(&secret["device"], access.as_str(), claude_session);
+        let phanthy_request = random_uuid()?;
+        let mut headers = device::chat_headers(&secret["device"], access.as_str(), codeo_session);
+        headers["x-phanthy-request"] = json!(phanthy_request);
         let proof = device::proof_headers(
             &secret["device"],
             access,
@@ -221,7 +225,7 @@ fn attempt(
             MESSAGES_PATH,
             &text,
             "",
-            claude_session,
+            codeo_session,
         )?;
         for (key, value) in proof.as_object().into_iter().flatten() {
             headers[key] = value.clone();
@@ -229,7 +233,7 @@ fn attempt(
 
         let response = match http::open_raw_timeout(
             "POST",
-            &format!("{}{MESSAGES_URL}", api::base(secret)),
+            &format!("{}{MESSAGES_PATH}", api::base(secret)),
             headers,
             Some(text.as_bytes()),
             600_000,
@@ -270,29 +274,220 @@ fn attempt(
     }
 }
 
-fn build_body(source: &Value, model: &str, device: &Value, claude_session: &str) -> Result<Value> {
+/// 新版内核请求体按 `phanthy-codeo 0.2.21` + `@ai-sdk/anthropic` 的最终出站形态：
+/// - `/v1/messages` 无 `?beta=true`；`stream: true`；
+/// - `max_tokens = min(模型目录输出上限, 128000)`；
+/// - `thinking: {"type":"adaptive"}` + `output_config: {"effort": ...}`（新版不再带 display/context_management/metadata）；
+/// - system 与 messages 转为 AI SDK Anthropic 的 block 数组，并按内核 `N8l` 规则给
+///   前两条 system / 最后两条非 system 消息加 `cache_control: {"type":"ephemeral"}`；
+/// - 有工具时默认 `tool_choice: {"type":"auto"}`。
+fn build_body(source: &Value, model: &str, _codeo_session: &str) -> Result<Value> {
     let mut body = sdk::protocol::request("anthropic", source, model)?;
     if !body.is_object() {
         return Err(Error::http(400, "对话负载转换失败"));
     }
     body["stream"] = json!(true);
-    body["max_tokens"] = json!(32000);
-    body["thinking"] = json!({ "type": "adaptive", "display": "updates" });
-    body["context_management"] = json!({
-        "edits": [{ "type": "clear_thinking_20251015", "keep": "all" }]
-    });
-    body["output_config"] = json!({ "effort": "high" });
-    let user_id = format!(
-        "{{\"device_id\":\"{}\",\"account_uuid\":\"\",\"session_id\":\"{}\"}}",
-        device::claude_user_id(device),
-        claude_session
-    );
-    body["metadata"] = json!({ "user_id": user_id });
+    body["max_tokens"] = json!(model_max_output_tokens(model));
+    match requested_effort(source) {
+        Some(effort) => {
+            body["thinking"] = json!({ "type": "adaptive" });
+            body["output_config"] = json!({ "effort": effort });
+        }
+        None => {
+            if let Some(map) = body.as_object_mut() {
+                map.remove("thinking");
+                map.remove("output_config");
+            }
+        }
+    }
+    normalize_system(&mut body);
+    normalize_messages(&mut body);
+    if body["tools"].as_array().is_some_and(|tools| !tools.is_empty()) {
+        if body["tool_choice"].is_null() {
+            body["tool_choice"] = json!({ "type": "auto" });
+        }
+    } else if body["tools"].as_array().is_some_and(|tools| tools.is_empty()) {
+        if let Some(map) = body.as_object_mut() {
+            map.remove("tools");
+        }
+    }
     if let Some(map) = body.as_object_mut() {
-        map.remove("stream_options");
-        map.remove("max_completion_tokens");
+        for key in [
+            "metadata",
+            "context_management",
+            "stream_options",
+            "max_completion_tokens",
+            "reasoning_effort",
+        ] {
+            map.remove(key);
+        }
     }
     Ok(body)
+}
+
+fn model_max_output_tokens(model: &str) -> i64 {
+    let Some(cached) = sdk::catalog::cached().ok() else {
+        return CODEO_MAX_OUTPUT_TOKENS;
+    };
+    let Some(models) = cached["models"].as_array() else {
+        return CODEO_MAX_OUTPUT_TOKENS;
+    };
+    for item in models {
+        let id = item["id"].as_str().unwrap_or("");
+        if id.is_empty() {
+            continue;
+        }
+        let matched = id == model
+            || model.ends_with(&format!("/{id}"))
+            || id.ends_with(&format!("/{model}"));
+        if !matched {
+            continue;
+        }
+        for value in [
+            &item["limits"]["max_output_tokens"],
+            &item["limits"]["output"],
+            &item["max_output_tokens"],
+            &item["max_tokens"],
+        ] {
+            let limit = value
+                .as_i64()
+                .or_else(|| value.as_f64().map(|number| number as i64))
+                .unwrap_or(0);
+            if limit > 0 {
+                return limit.min(CODEO_MAX_OUTPUT_TOKENS);
+            }
+        }
+    }
+    CODEO_MAX_OUTPUT_TOKENS
+}
+
+fn requested_effort(source: &Value) -> Option<&'static str> {
+    let mut raw = pick_str(source, &["reasoning_effort"]);
+    if raw.is_empty() {
+        raw = pick_str(&source["reasoning"], &["effort"]);
+    }
+    let lower = raw.to_ascii_lowercase();
+    match lower.as_str() {
+        "none" | "off" | "disabled" => None,
+        "low" => Some("low"),
+        "medium" | "med" => Some("medium"),
+        "xhigh" | "extra_high" => Some("xhigh"),
+        "max" => Some("max"),
+        _ => Some("high"),
+    }
+}
+
+fn text_block(text: &str) -> Value {
+    json!({ "type": "text", "text": text })
+}
+
+fn mark_cache_control(block: &mut Value) {
+    if let Some(object) = block.as_object_mut() {
+        if !object.contains_key("cache_control") {
+            object.insert("cache_control".into(), json!({ "type": "ephemeral" }));
+        }
+    }
+}
+
+fn normalize_system(body: &mut Value) {
+    let system = &body["system"];
+    let blocks: Vec<Value> = if let Some(text) = system.as_str() {
+        if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![text_block(text)]
+        }
+    } else if let Some(items) = system.as_array() {
+        items
+            .iter()
+            .filter_map(|item| {
+                if let Some(text) = item.as_str() {
+                    Some(text_block(text))
+                } else if item.is_object() {
+                    Some(item.clone())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    } else if system.is_object() {
+        vec![system.clone()]
+    } else {
+        return;
+    };
+    if blocks.is_empty() {
+        if let Some(map) = body.as_object_mut() {
+            map.remove("system");
+        }
+        return;
+    }
+    let mut blocks = blocks;
+    if let Some(last) = blocks.last_mut() {
+        mark_cache_control(last);
+    }
+    body["system"] = Value::Array(blocks);
+}
+
+fn normalize_content(content: &Value) -> Option<Value> {
+    if let Some(text) = content.as_str() {
+        return Some(Value::Array(vec![text_block(text)]));
+    }
+    content.as_array().map(|items| {
+        Value::Array(
+            items
+                .iter()
+                .map(|item| {
+                    item.as_str()
+                        .map(text_block)
+                        .unwrap_or_else(|| item.clone())
+                })
+                .collect(),
+        )
+    })
+}
+
+fn cache_last_content_block(message: &mut Value) {
+    let Some(blocks) = message
+        .as_object_mut()
+        .and_then(|object| object.get_mut("content"))
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    for block in blocks.iter_mut().rev() {
+        let kind = block["type"].as_str().unwrap_or("");
+        if matches!(
+            kind,
+            "text" | "tool_use" | "tool_result" | "image" | "document"
+        ) {
+            mark_cache_control(block);
+            break;
+        }
+    }
+}
+
+fn normalize_messages(body: &mut Value) {
+    let Some(messages) = body["messages"].as_array().cloned() else {
+        return;
+    };
+    let mut normalized = Vec::with_capacity(messages.len());
+    for mut message in messages {
+        if message["role"].as_str().is_some_and(|role| role == "system") {
+            continue;
+        }
+        if let Some(content) = normalize_content(&message["content"]) {
+            message["content"] = content;
+        }
+        normalized.push(message);
+    }
+    let len = normalized.len();
+    if len > 0 {
+        let start = len.saturating_sub(2);
+        for message in &mut normalized[start..] {
+            cache_last_content_block(message);
+        }
+    }
+    body["messages"] = Value::Array(normalized);
 }
 
 fn stream(

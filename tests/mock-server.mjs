@@ -1,21 +1,24 @@
-// 本地 mock 上游：按 PhanthyWork 2.56.1 桌面画像校验对话与伴随上报。
-// 覆盖 /v1/messages?beta=true 头/体/证明、request-id、usage/requests、task_quality、response_feedback。
+// 本地 mock 上游：按 PhanthyWork 桌面端 + 新版 phanthy-codeo 0.2.21 内核画像校验对话与伴随上报。
+// 覆盖 /v1/messages（无 beta=true）头/体/证明、request-id、usage/requests、task_quality、response_feedback。
 import http from "node:http";
 import crypto from "node:crypto";
 
 const port = Number(process.argv[2] || 8899);
 const ACCOUNT_ID = process.argv[3] || "acct-1";
-const DESKTOP_BETA =
-  "claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27,mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13,effort-2025-11-24,thinking-display-updates-2026-08-18";
-const FORBIDDEN_PCL_HEADERS = [
-  "x-phanthy-client-source",
-  "x-phanthy-product",
-  "x-phanthy-cli-device",
-  "x-phanthy-project",
-  "x-phanthy-session",
-  "x-phanthy-request",
-  "x-phanthy-client",
-  "x-phanthy-client-version",
+const CODEO_UA = "phanthy-codeo/0.2.21";
+const LEGACY_CLAUDE_HEADERS = [
+  "anthropic-beta",
+  "anthropic-dangerous-direct-browser-access",
+  "x-app",
+  "x-stainless-arch",
+  "x-stainless-lang",
+  "x-stainless-os",
+  "x-stainless-package-version",
+  "x-stainless-retry-count",
+  "x-stainless-runtime",
+  "x-stainless-runtime-version",
+  "x-stainless-timeout",
+  "x-request-id",
 ];
 const state = {
   identityPk: null,
@@ -40,7 +43,7 @@ const state = {
   failures: [],
   requests: [],
   chatCalls: [],
-  pclHeadersSeen: [],
+  legacyHeadersSeen: [],
 };
 
 const b64u = (buf) => Buffer.from(buf).toString("base64url");
@@ -149,10 +152,10 @@ const server = http.createServer(async (req, res) => {
     else body = Object.fromEntries(new URLSearchParams(raw.toString("utf8")));
   }
   const ua = String(req.headers["user-agent"] || "");
-  const seenPcl = FORBIDDEN_PCL_HEADERS.filter((name) => req.headers[name] !== undefined);
-  if (seenPcl.length) {
-    state.pclHeadersSeen.push({ path, headers: seenPcl });
-    state.failures.push(`${path}: 出现 PCL 请求头 ${seenPcl.join(",")}`);
+  const seenLegacy = LEGACY_CLAUDE_HEADERS.filter((name) => req.headers[name] !== undefined);
+  if (seenLegacy.length) {
+    state.legacyHeadersSeen.push({ path, headers: seenLegacy });
+    state.failures.push(`${path}: 出现旧 Claude Code 请求头 ${seenLegacy.join(",")}`);
   }
   if (ua.startsWith("phanthy-code-launcher/") || ua.startsWith("phanthy-code-cli/")) {
     state.failures.push(`${path}: 出现旧身份 UA ${ua}`);
@@ -233,7 +236,7 @@ const server = http.createServer(async (req, res) => {
     if (path === "/api/phanthy_code/models") {
       return json(res, 200, {
         models: [
-          { id: "phanthy/claude-sonnet-4.5", name: "Sonnet 4.5" },
+          { id: "phanthy/claude-sonnet-4.5", name: "Sonnet 4.5", limits: { max_output_tokens: 64000 } },
           { id: "phanthy/deepseek-v4.1-flash-1017", name: "DeepSeek V4.1 Flash" },
           { id: "phanthy/gpt-5.1", name: "GPT 5.1" },
         ],
@@ -384,45 +387,63 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { schemaVersion: 1, acknowledged: events.map((event) => event.id), collectionGaps: 0 });
     }
     if (path === "/v1/messages") {
+      const codeoSession = String(req.headers["x-phanthy-session"] || "");
       const claudeSession = String(req.headers["x-claude-code-session-id"] || "");
-      let metadata = null;
-      if (body.metadata && typeof body.metadata.user_id === "string") {
-        try { metadata = JSON.parse(body.metadata.user_id); } catch { metadata = null; }
+      const phanthyRequest = String(req.headers["x-phanthy-request"] || "");
+      let cliDevice = null;
+      try {
+        cliDevice = JSON.parse(Buffer.from(String(req.headers["x-phanthy-cli-device"] || ""), "base64url").toString("utf8"));
+      } catch {
+        cliDevice = null;
       }
+      const messageBlocks = Array.isArray(body.messages) && body.messages.length > 0 && body.messages.every((message) => Array.isArray(message.content));
+      const cachedMessage = Array.isArray(body.messages) && body.messages.some((message) => Array.isArray(message.content) && message.content.some((block) => block?.cache_control?.type === "ephemeral"));
+      const cachedSystem = Array.isArray(body.system) && body.system.length > 0 && body.system[body.system.length - 1]?.cache_control?.type === "ephemeral";
       const checks = {
         taskQualityPreflight: state.taskQualityPreflights >= state.chatCalls.length + 1,
-        betaQuery: url.searchParams.get("beta") === "true",
-        userAgent: ua === "claude-cli/2.1.346 (external, sdk-cli)",
-        accept: req.headers.accept === "application/json",
+        noBetaQuery: url.search === "",
+        userAgent: ua === CODEO_UA,
+        accept: req.headers.accept === "*/*",
+        acceptEncoding: String(req.headers["accept-encoding"] || "").includes("gzip"),
         anthropicVersion: req.headers["anthropic-version"] === "2023-06-01",
-        anthropicBeta: req.headers["anthropic-beta"] === DESKTOP_BETA,
-        dangerousDirect: req.headers["anthropic-dangerous-direct-browser-access"] === "true",
-        xApp: req.headers["x-app"] === "cli",
-        sessionUuid: /^[0-9a-f-]{36}$/.test(claudeSession),
-        noRequestId: !req.headers["x-request-id"],
-        stainlessArch: req.headers["x-stainless-arch"] === "x64",
-        stainlessLang: req.headers["x-stainless-lang"] === "js",
-        stainlessOs: req.headers["x-stainless-os"] === "Windows",
-        stainlessPackage: req.headers["x-stainless-package-version"] === "0.128.0",
-        stainlessRetry: req.headers["x-stainless-retry-count"] === "0",
-        stainlessRuntime: req.headers["x-stainless-runtime"] === "node",
-        stainlessRuntimeVersion: req.headers["x-stainless-runtime-version"] === "v26.12.1",
-        stainlessTimeout: req.headers["x-stainless-timeout"] === "120",
+        clientSource: req.headers["x-phanthy-client-source"] === "cli",
+        product: req.headers["x-phanthy-product"] === "phanthy_code",
+        client: req.headers["x-phanthy-client"] === "cli",
+        project: req.headers["x-phanthy-project"] === "global",
+        sessionFormat: /^ses_[0-9A-Za-z]{26}$/.test(codeoSession),
+        sessionMirror: claudeSession === codeoSession,
+        requestUuid: /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(phanthyRequest),
+        cliDevice:
+          Boolean(cliDevice) &&
+          cliDevice.version === 1 &&
+          cliDevice.cliVersion === "0.2.21" &&
+          /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(cliDevice.collectedAt || "") &&
+          /^DESKTOP-/.test(cliDevice.hostname || "") &&
+          typeof cliDevice.username === "string" &&
+          cliDevice.platform === "win32" &&
+          cliDevice.arch === "x64" &&
+          typeof cliDevice.osRelease === "string" &&
+          Array.isArray(cliDevice.ipCandidates) &&
+          cliDevice.ipCandidates.length > 0 &&
+          cliDevice.ipCandidates.every((ip) => /^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) &&
+          Array.isArray(cliDevice.networkInterfaces) &&
+          cliDevice.networkInterfaces.length >= 2 &&
+          cliDevice.networkInterfaces.some((item) => item.internal === false && item.family === "IPv4" && typeof item.address === "string" && typeof item.cidr === "string" && typeof item.netmask === "string" && typeof item.mac === "string") &&
+          cliDevice.networkInterfaces.some((item) => item.internal === true && item.address === "127.0.0.1") &&
+          Array.isArray(cliDevice.routes) &&
+          cliDevice.routes.length > 0 &&
+          typeof cliDevice.defaultGateway === "string" &&
+          /^\d{1,3}(\.\d{1,3}){3}$/.test(cliDevice.defaultGateway),
         proofHeaders: Boolean(req.headers["x-phanthy-desktop-session"]) && Boolean(req.headers["x-phanthy-proof-signature"]),
         stream: body.stream === true,
-        maxTokens: body.max_tokens === 32000,
-        thinking: body.thinking?.type === "adaptive" && body.thinking?.display === "updates",
-        contextManagement:
-          Array.isArray(body.context_management?.edits) &&
-          body.context_management.edits[0]?.type === "clear_thinking_20251015" &&
-          body.context_management.edits[0]?.keep === "all",
+        maxTokensFromCatalog: body.max_tokens === 64000,
+        thinking: body.thinking?.type === "adaptive" && !Object.prototype.hasOwnProperty.call(body.thinking || {}, "display"),
         outputConfig: body.output_config?.effort === "high",
-        metadata:
-          Boolean(metadata) &&
-          /^[0-9a-f]{64}$/.test(metadata.device_id || "") &&
-          metadata.account_uuid === "" &&
-          metadata.session_id === claudeSession,
-        messages: Array.isArray(body.messages) && body.messages.length > 0,
+        noMetadata: !Object.prototype.hasOwnProperty.call(body, "metadata"),
+        noContextManagement: !Object.prototype.hasOwnProperty.call(body, "context_management"),
+        messagesBlocks: messageBlocks,
+        cachedMessages: cachedMessage,
+        cachedSystem,
         model: typeof body.model === "string" && body.model.length > 0,
       };
       const failedChecks = Object.entries(checks).filter(([, ok]) => !ok).map(([name]) => name);
@@ -437,11 +458,19 @@ const server = http.createServer(async (req, res) => {
       const responseModel = `phanthy.com/${tail}`;
       state.chatCalls.push({
         requestId,
-        claude: claudeSession,
+        claude: codeoSession,
+        codeoSession,
+        phanthyRequest,
         model: String(body.model),
         responseModel,
-        metadataDeviceId: metadata.device_id,
         query: url.search,
+        maxTokens: body.max_tokens,
+        thinking: body.thinking,
+        outputConfig: body.output_config,
+        systemBlocks: Array.isArray(body.system) ? body.system.length : 0,
+        messageBlocks,
+        cachedMessage,
+        cachedSystem,
       });
       res.writeHead(200, {
         "content-type": "text/event-stream",
@@ -470,7 +499,7 @@ const server = http.createServer(async (req, res) => {
         taskQualityRejected: state.taskQualityRejected,
         failTaskQuality: state.failTaskQuality,
         feedbackChecked: state.feedbackChecked,
-        pclHeadersSeen: state.pclHeadersSeen,
+        legacyHeadersSeen: state.legacyHeadersSeen,
         usageReported: state.usageReported,
         taskQualityBatches: state.taskQualityBatches,
         feedbackPulls: state.feedbackPulls,

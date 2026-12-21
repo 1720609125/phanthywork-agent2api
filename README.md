@@ -2,12 +2,12 @@
 
 把 `code.phanthy.com` 接进 [Agent2API](https://github.com/aimod-cc/Agent2API)。Rust → `wasm32-unknown-unknown`，单文件约 510 KB，纯 HTTP，不需要本机回环或 sidecar 进程。
 
-当前版本：**0.1.5**（`pack.json` / `Cargo.toml` 同步）。
+当前版本：**0.1.6**（`pack.json` / `Cargo.toml` 同步）。
 
 ## 安装
 
-1. 导入 `agent2api-wasm-phanthy-0.1.5-wasm32-unknown-unknown.zip`（Releases 发布后为同名资产），在 Agent2API「插件」里导入；
-2. 或本地构建后导入 `dist/agent2api-wasm-phanthy-0.1.5-wasm32-unknown-unknown.zip`。
+1. 导入 `agent2api-wasm-phanthy-0.1.6-wasm32-unknown-unknown.zip`（Releases 发布后为同名资产），在 Agent2API「插件」里导入；
+2. 或本地构建后导入 `dist/agent2api-wasm-phanthy-0.1.6-wasm32-unknown-unknown.zip`。
 
 包内结构：`pack.json`、`wasm.json`、`phanthy.wasm`、`assets/logo.png`、`README.md`、`LICENSE`。
 
@@ -27,7 +27,7 @@ https://gitee.com/agentmax/agent2api-plugin-source/raw/master/catalog.json
 |---|---|
 | 网页登录 | 官方授权页 + PKCE（S256），把**地址栏整条回跳网址**粘回来即可；不声明 `login.managed` / `login.loopback`，云端网关、远程面板同样可用 |
 | 手动凭据 | 粘贴 `refresh_token` 或整个 `credentials.json` 内容 |
-| 对话 | 纯 PhanthyWork 2.56.1 桌面画像：`POST /v1/messages?beta=true`，Claude Code 2.1.346 内核 UA/请求头/请求体 + `desktop-inference-v2` 证明；401 刷新一次；同一会话复用 `x-claude-code-session-id`（24h TTL），新会话换新 |
+| 对话 | 纯 PhanthyWork 2.56.1 桌面端 + 新版内核 `phanthy-codeo 0.2.21`：`POST /v1/messages`，AI SDK Anthropic 请求头/请求体 + `desktop-inference-v2` 证明；401 刷新一次；同一会话复用 `x-phanthy-session` / `x-claude-code-session-id`（`ses_` + 26 base62，24h TTL），新会话换新 |
 | 伴随上报 | 对话前预检 `task_quality`（空 events 心跳，HTTP 2xx + `schemaVersion:1` + `acknowledged` 才放行）；对话结束后 best-effort 上报：`/api/oauth/usage/requests`（真实响应头 `request-id`）、`/api/phanthy_code/task_quality`（`submitted` / `request_observed`（真实 requestId 与模型）/ `execution_completed`）、`/api/phanthy_code/response_feedback` |
 | 模型目录 | `GET /api/phanthy_code/models`，`phanthy/` 前缀原样保留；刷新时声明 `refresh_uses_account: true`，由宿主授予维护账号上下文 |
 | 额度 | 钱包积分 + 套餐/奖励拆分 + 用量窗口，输出宿主认识的 `available` / `totalLeft` / `planLeft` / `bonusLeft`、`windows[]`、`credits[]`、`quotaSources[]` |
@@ -53,14 +53,14 @@ https://gitee.com/agentmax/agent2api-plugin-source/raw/master/catalog.json
 | `POST /oauth/token` 换票、资料、模型目录、额度/钱包读 | PhanthyWork sidecar：`user-agent: Bun/1.3.14`、`accept: application/json`，无 PCL 四件套、无指纹头 |
 | 注册前查 `accountScope` 的 profile | 同上 sidecar `Bun/1.3.14` |
 | `desktop-installations/register`、`activities/summary`、签到 GET/POST | sidecar `Bun/1.3.14`，版本 `2.56.1`，并带 `v1` 六段签名 |
-| 对话 `/v1/messages?beta=true` | Claude Code 2.1.346 内核画像：`claude-cli/2.1.346 (external, sdk-cli)` + `anthropic-beta` 8 项 + `x-stainless-*`（timeout 120）+ `desktop-inference-v2` 证明 |
+| 对话 `POST /v1/messages` | 新版 `phanthy-codeo 0.2.21` 内核画像：`phanthy-codeo/0.2.21` + `x-phanthy-client-source: cli` / `x-phanthy-product: phanthy_code` / `x-phanthy-client: cli` / `x-phanthy-project: global` / `x-phanthy-session: ses_*` / `x-phanthy-request: <UUID>` / `x-phanthy-cli-device` + 经 sidecar 补齐的 `x-claude-code-session-id` / `desktop-inference-v2` 证明 |
 | 伴随上报 | sidecar `Bun/1.3.14`：`usage/requests`、`task_quality`、`response_feedback` |
 
-对话请求体按抓包补齐：`max_tokens: 32000`、`thinking: {"type":"adaptive","display":"updates"}`、`context_management`（`clear_thinking_20251015`，`keep: "all"`）、`output_config: {"effort":"high"}`，以及 `metadata.user_id`（稳定 64 位 hex `device_id`、空 `account_uuid`、当前会话 `session_id`）。
+对话请求体按 `phanthy-codeo 0.2.21` 直连抓包：`max_tokens = min(模型目录输出上限, 128000)`（目录无上限时 128000）、`thinking: {"type":"adaptive"}`、`output_config: {"effort":"high"}`（宿主传入合法 `reasoning_effort` 时按 low/medium/high/xhigh/max 映射）；system / messages 转为 AI SDK Anthropic block 数组，并按内核规则给前两条 system 与最后两条非 system 消息加 `cache_control: {"type":"ephemeral"}`；有工具时默认 `tool_choice: {"type":"auto"}`；不再发送旧内核的 `context_management`、`metadata.user_id`。
 
-`desktop-inference-v2` 的 canonical 仍为十二段，path 固定 `/v1/messages`（不含 `?beta=true`）；proof 用注册设备的 `inferenceSk` 签名。
+`desktop-inference-v2` 的 canonical 仍为十二段，path 固定 `/v1/messages`，其中 `x-claude-code-session-id` 等于 `x-phanthy-session` 的 `ses_...`；proof 用注册设备的 `inferenceSk` 签名。
 
-会话 ID 复用：同一对话多轮请求固定同一个 `x-claude-code-session-id`，新对话重新生成；不发送 `x-phanthy-session` / `x-phanthy-request` / `x-phanthy-client`。会话键优先取宿主传入的 `session`，没有时用首条 system/developer + 首条 user 消息哈希兜底；保存在宿主 conversation 状态（schema=1，24h TTL），并绑定当前 `installationId` + `accountScope`——同一对话切换账号或设备变化时自动生成新 UUID，避免旧 sessionId 串入新账号的 `task_quality`；旧版无绑定字段的状态首次读取会迁移为新 UUID。
+会话 ID 复用：同一对话多轮请求固定同一个 `ses_` + 26 base62 的 codeo 会话 ID（同时写入 `x-phanthy-session`、`x-claude-code-session-id`，并作为 `task_quality` 的 sessionId），新对话重新生成；每次请求生成独立 `x-phanthy-request` UUID。会话键优先取宿主传入的 `session`，没有时用首条 system/developer + 首条 user 消息哈希兜底；保存在宿主 conversation 状态（schema=2，24h TTL），并绑定当前 `installationId` + `accountScope`——同一对话切换账号或设备变化时自动生成新会话 ID，旧版 UUID 状态首次读取自动迁移为新 ID。
 
 伴随上报（对话前先做准入门槛，对话后 best-effort 上报）：
 
@@ -117,14 +117,14 @@ node tests/e2e.mjs  target/wasm32-unknown-unknown/release/agent2api_wasm_phanthy
 
 - `v1` 六段：方法、路径、时间戳、nonce、body 的 sha256、幂等键；
 - `desktop-device-v1` 七段：accountScope、installationId、identity 公钥、推理公钥、时间戳、nonce；
-- 桌面对话画像与 `desktop-inference-v2` 十二段证明：校验无 PCL 四件套/无 `x-request-id`、`/v1/messages?beta=true`、UA/`anthropic-beta`/`x-stainless-*`/请求体桌面参数/metadata；
+- 新版内核对话画像与 `desktop-inference-v2` 十二段证明：校验 `/v1/messages` 无 query、UA `phanthy-codeo/0.2.21`、`x-phanthy-*` 新版内核头与 `x-phanthy-cli-device` JSON、`ses_` 会话、独立 `x-phanthy-request` UUID、无旧 Claude Code 头、请求体 `max_tokens`/thinking/cache_control 形态；
 - 伴随上报一致性：`usage/requests` 的 requestId、`task_quality` 的 requestId/模型/会话/id 字段及 `response_feedback` 查询参数，必须与 mock 记录的真实对话一一对应。
 
 canonical 拼错、body 二次序列化、请求画像串味或伴随事件对不上都会让 mock 直接失败。
 
 ## 协议要点
 
-- 对话统一走 `POST /v1/messages?beta=true` + Claude Code 2.1.346 请求画像 + `x-phanthy-desktop-session` / `x-phanthy-proof-*`；证明用 `inferenceSk` 签 `desktop-inference-v2` 十二段 canonical（path `/v1/messages`）；
+- 对话统一走 `POST /v1/messages` + `phanthy-codeo 0.2.21` 请求画像 + `x-phanthy-desktop-session` / `x-phanthy-proof-*`；证明用 `inferenceSk` 签 `desktop-inference-v2` 十二段 canonical（path `/v1/messages`，session 字段取 `x-claude-code-session-id` = `x-phanthy-session`）；
 - 数据面、注册/签到、伴随接口统一使用 sidecar `Bun/1.3.14`；设备注册版本 `2.56.1`，请求头只保留桌面端画像；
 - `installationId = "di_" + b64url(sha256(SPKI_DER[12:]))`，只由 identity 公钥派生；
 - 设备注册 canonical 与 `x-desktop-timestamp` / `x-desktop-nonce` 同源；

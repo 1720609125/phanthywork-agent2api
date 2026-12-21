@@ -248,7 +248,7 @@ console.log("== conversation（/v1/messages 流式 + 会话复用）");
   }
   const ask = (session, content) => {
     host.state.sse = "";
-    const params = { body: { model: "phanthy/claude-sonnet-4.5", messages: [{ role: "user", content }] } };
+    const params = { body: { model: "phanthy/claude-sonnet-4.5", messages: [{ role: "system", content: "You are phanthy-codeo, a coding agent." }, { role: "user", content }] } };
     if (session) params.session = session;
     return host.call("conversation", params);
   };
@@ -291,7 +291,7 @@ console.log("== conversation（/v1/messages 流式 + 会话复用）");
   check("预检失败计数 +1", after.taskQualityRejected === before.taskQualityRejected + 1, JSON.stringify({ before: before.taskQualityRejected, after: after.taskQualityRejected }));
   control(false);
 
-  // 同一对话切到另一个账号/设备：必须换新 claude_session，不能把旧 sessionId 带进新账号的 task_quality。
+  // 同一对话切到另一个账号/设备：必须换新 codeo session，不能把旧 sessionId 带进新账号的 task_quality。
   const PORT_B = await new Promise((resolve, reject) => {
     const probe = net.createServer();
     probe.once("error", reject);
@@ -316,7 +316,7 @@ console.log("== conversation（/v1/messages 流式 + 会话复用）");
   const switched1 = ask("conv-e2e-a", "切换账号后第一轮");
   check("同对话切换账号后仍可对话", !switched1.error, JSON.stringify(switched1).slice(0, 240));
   const stateB1 = mockStateOn(BASE_B);
-  check("切换账号后的会话 UUID 与旧账号不同", stateB1.chatCalls.length === 1 && stateB1.chatCalls[0].claude !== oldClaude, JSON.stringify({ oldClaude, newClaude: stateB1.chatCalls[0]?.claude }));
+  check("切换账号后的 codeo 会话 ID 与旧账号不同且格式正确", stateB1.chatCalls.length === 1 && stateB1.chatCalls[0].claude !== oldClaude && /^ses_[0-9A-Za-z]{26}$/.test(stateB1.chatCalls[0].claude), JSON.stringify({ oldClaude, newClaude: stateB1.chatCalls[0]?.claude }));
   check("切换账号后的 task_quality 用新会话且校验通过", stateB1.failures.length === 0 && stateB1.taskQualityBatches.length === 1 && stateB1.taskQualityBatches[0].installationId === stateB1.observationInstallationId && stateB1.taskQualityBatches[0].installationId !== stateB1.installationId && stateB1.taskQualityBatches[0].events.every((event) => event.sessionId === stateB1.chatCalls[0].claude), JSON.stringify({ failures: stateB1.failures, batches: stateB1.taskQualityBatches.length, observationInstallationId: stateB1.observationInstallationId, signedInstallationId: stateB1.installationId, batchInstallation: stateB1.taskQualityBatches[0]?.installationId, chatSession: stateB1.chatCalls[0]?.claude, eventSessions: (stateB1.taskQualityBatches[0]?.events || []).map((event) => event.sessionId) }));
   const switched2 = ask("conv-e2e-a", "切换账号后第二轮");
   const stateB2 = mockStateOn(BASE_B);
@@ -338,19 +338,23 @@ console.log("== mock 侧校验");
   const response = curl({ method: "GET", url: `${BASE}/__state`, headers: {} });
   const state = JSON.parse(response.data.toString("utf8"));
   check("签名失败数为 0", state.failures.length === 0, JSON.stringify(state.failures));
-  check("没有出现 PCL 请求头", state.pclHeadersSeen.length === 0, JSON.stringify(state.pclHeadersSeen));
+  check("没有出现旧 Claude Code 请求头", state.legacyHeadersSeen.length === 0, JSON.stringify(state.legacyHeadersSeen));
   check("v1 签名至少校验 2 次", state.v1Checked >= 2, String(state.v1Checked));
   check("desktop-inference-v2 证明校验 5 次", state.proofChecked === 5, String(state.proofChecked));
-  check("桌面对话画像校验 5 次", state.desktopChatChecked === 5, String(state.desktopChatChecked));
+  check("新版内核对话画像校验 5 次", state.desktopChatChecked === 5, String(state.desktopChatChecked));
   const calls = state.chatCalls || [];
   check("chatCalls 记录 5 次", calls.length === 5, JSON.stringify(calls));
   if (calls.length === 5) {
-    check("同会话复用 x-claude-code-session-id", calls[0].claude === calls[1].claude, JSON.stringify([calls[0], calls[1]]));
+    check("同会话复用 x-phanthy-session", calls[0].claude === calls[1].claude, JSON.stringify([calls[0], calls[1]]));
     check("不同会话换新 session", calls[2].claude !== calls[0].claude, JSON.stringify([calls[0], calls[2]]));
     check("无 session 按首条消息复用", calls[3].claude === calls[4].claude && calls[3].claude !== calls[0].claude, JSON.stringify([calls[0], calls[3], calls[4]]));
+    check("会话 ID 均为 ses_ + 26 base62", calls.every((call) => /^ses_[0-9A-Za-z]{26}$/.test(call.claude)), JSON.stringify(calls.map((call) => call.claude)));
     check("每次请求都有独立 request-id", new Set(calls.map((call) => call.requestId)).size === 5, JSON.stringify(calls.map((call) => call.requestId)));
-    check("对话 URL 均带 ?beta=true", calls.every((call) => call.query === "?beta=true"), JSON.stringify(calls.map((call) => call.query)));
-    check("metadata.device_id 跨请求稳定", new Set(calls.map((call) => call.metadataDeviceId)).size === 1, JSON.stringify(calls.map((call) => call.metadataDeviceId)));
+    check("每次请求都有独立 x-phanthy-request UUID", new Set(calls.map((call) => call.phanthyRequest)).size === 5 && calls.every((call) => /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(call.phanthyRequest)), JSON.stringify(calls.map((call) => call.phanthyRequest)));
+    check("对话 URL 均为 /v1/messages（无 ?beta=true）", calls.every((call) => call.query === ""), JSON.stringify(calls.map((call) => call.query)));
+    check("请求体 max_tokens 取模型目录上限 64000", calls.every((call) => call.maxTokens === 64000), JSON.stringify(calls.map((call) => call.maxTokens)));
+    check("请求体 thinking/output_config 为新版内核形态", calls.every((call) => call.thinking?.type === "adaptive" && !("display" in call.thinking) && call.outputConfig?.effort === "high"), JSON.stringify(calls.map((call) => ({ thinking: call.thinking, outputConfig: call.outputConfig }))));
+    check("请求体 system/messages 为 block 数组并带 ephemeral cache_control", calls.every((call) => call.systemBlocks > 0 && call.messageBlocks && call.cachedMessage && call.cachedSystem), JSON.stringify(calls.map((call) => ({ systemBlocks: call.systemBlocks, messageBlocks: call.messageBlocks, cachedMessage: call.cachedMessage, cachedSystem: call.cachedSystem }))));
     check("usage/requests 报告了所有 request-id", calls.every((call) => state.usageReported.includes(call.requestId)), JSON.stringify(state.usageReported));
   }
   check("usage/requests 上报 5 次", state.usageRequestsChecked === 5, String(state.usageRequestsChecked));
@@ -398,7 +402,7 @@ console.log("== mock 侧校验");
   check("注册走桌面且签名", state.requests.some((item) => item.path === "/api/oauth/desktop-installations/register" && item.ua === "Bun/1.3.14" && item.signed));
   check("推理令牌走桌面且签名", state.requests.some((item) => item.path === "/api/oauth/activities/summary" && item.ua === "Bun/1.3.14" && item.signed));
   check("签到走桌面且签名", state.requests.some((item) => item.path === "/api/oauth/rewards" && item.ua === "Bun/1.3.14" && item.signed));
-  check("对话走桌面画像且带证明", state.requests.some((item) => item.path === "/v1/messages" && item.query === "?beta=true" && item.ua.startsWith("claude-cli/2.1.346") && item.signed));
+  check("对话走新版内核画像且带证明", state.requests.some((item) => item.path === "/v1/messages" && item.query === "" && item.ua === "phanthy-codeo/0.2.21" && item.signed));
 }
 
 mock.kill();

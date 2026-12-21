@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.6
+
+- 对话面切换到 PhanthyWork 新版内核 `phanthy-codeo 0.2.21` 协议：`POST /v1/messages`（去掉 `?beta=true`），UA 改为 `phanthy-codeo/0.2.21`，补齐 `x-phanthy-client-source` / `x-phanthy-product` / `x-phanthy-client` / `x-phanthy-project` / `x-phanthy-session` / `x-phanthy-request` / `x-phanthy-cli-device`。
+- 移除旧 Claude Code 2.1.346 的 `x-stainless-*`、`x-app`、`anthropic-beta`、`metadata.user_id`、`context_management` 等请求特征；`x-claude-code-session-id` 与 `x-phanthy-session` 对齐，`desktop-inference-v2` 证明使用同一 `ses_` 会话 ID。
+- 请求体改为 AI SDK Anthropic 形态：`max_tokens` 取模型目录输出上限（默认 128000），`thinking: {"type":"adaptive"}` + `output_config: {"effort":"high"}`，system/messages 转 block 数组并添加 `cache_control: {"type":"ephemeral"}`，有工具时补 `tool_choice: {"type":"auto"}`。
+- 会话状态 schema 升级为 2：同一对话复用固定 `ses_` + 26 base62 会话 ID，绑定账号/设备，旧 UUID 状态自动迁移；`task_quality` / `response_feedback` 使用同一会话 ID。
+- mock 与 E2E 全量更新为新版内核画像校验并通过。
+
 ## 0.1.5
 
 - 修复“未使用账号”刷新模型列表失败：能力声明 `refresh_uses_account` 改为 `true`，宿主会在目录刷新时自动选择维护账号并向插件授予账号上下文。

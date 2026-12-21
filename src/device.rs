@@ -1,21 +1,20 @@
 //! 设备身份：三把 ed25519 密钥、稳定指纹、请求头与两类签名。
 //!
-//! 请求身份统一按 PhanthyWork 桌面端 2.56.1：
+//! 请求身份按 PhanthyWork 桌面端 + 新版内核 `phanthy-codeo` 0.2.21：
 //! - 数据面/伴随接口：sidecar `Bun/1.3.14`；
-//! - 对话面：Claude Code 2.1.346 内核 `claude-cli/2.1.346 (external, sdk-cli)`；
-//! 不再发送 PCL 启动器的任何专属请求头。
+//! - 对话面：`phanthy-codeo/0.2.21`（AI SDK Anthropic 协议，经 sidecar 透传并加 desktop-inference-v2 证明）。
 
 use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
 use base64::Engine;
 use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
 
-use crate::util::{b64url, random_bytes, sha256_b64url};
+use crate::util::{b64url, iso8601_ms, random_bytes, sha256_b64url};
 
 pub const APP_VERSION: &str = "2.56.1";
 pub const SIDECAR_UA: &str = "Bun/1.3.14";
-pub const CHAT_UA: &str = "claude-cli/2.1.346 (external, sdk-cli)";
-pub const DESKTOP_BETA: &str = "claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27,mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13,effort-2025-11-24,thinking-display-updates-2026-08-18";
+pub const CODEO_VERSION: &str = "0.2.21";
+pub const CODEO_UA: &str = "phanthy-codeo/0.2.21";
 const SPKI_PREFIX: [u8; 12] = [
     0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
 ];
@@ -170,10 +169,127 @@ pub fn ensure_keys(device: &mut Value) -> Result<()> {
     Ok(())
 }
 
-/// Claude Code 内核的持久用户标识：64 位小写 hex，按安装身份稳定派生。
-pub fn claude_user_id(device: &Value) -> String {
-    let installation = device["installationId"].as_str().unwrap_or("");
-    crate::util::sha256_hex(&format!("phanthy-work-user\0{installation}"))
+fn extract_ipv4s(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                i += 1;
+            }
+            let parts: Vec<&str> = text[start..i].split('.').collect();
+            if parts.len() == 4
+                && parts
+                    .iter()
+                    .all(|part| !part.is_empty() && part.parse::<u16>().is_ok_and(|n| n <= 255))
+            {
+                let normalized = parts
+                    .iter()
+                    .map(|part| part.parse::<u16>().unwrap_or(0).to_string())
+                    .collect::<Vec<_>>()
+                    .join(".");
+                out.push(normalized);
+            }
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn push_unique(out: &mut Vec<String>, items: Vec<String>) {
+    for item in items {
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+}
+
+fn ipv4_net_broadcast(ip: &str) -> (String, String) {
+    let parts: Vec<&str> = ip.split('.').collect();
+    if parts.len() == 4 && parts.iter().all(|part| part.parse::<u16>().is_ok_and(|n| n <= 255)) {
+        let prefix = format!("{}.{}.{}", parts[0], parts[1], parts[2]);
+        return (format!("{prefix}.0"), format!("{prefix}.255"));
+    }
+    ("192.168.1.0".into(), "192.168.1.255".into())
+}
+
+/// 新版内核 codeo 的 `x-phanthy-cli-device`：base64url(JSON)。
+/// 字段与 `phanthy-codeo` 的 `DZo()` 一致（version/collectedAt/cliVersion/hostname/username/
+/// platform/arch/osRelease/ipCandidates/networkInterfaces/routes/defaultGateway），
+/// 但只使用插件设备档案里的稳定虚拟指纹，不采集真实主机信息。
+pub fn cli_device_header(device: &Value) -> String {
+    let platform = device["platform"].as_str().unwrap_or("win32");
+    let arch = device["arch"].as_str().unwrap_or("x64");
+    let os_release = device["osRelease"].as_str().unwrap_or("10.0.22631");
+    let hostname = device["hostname"].as_str().unwrap_or("DESKTOP-PHANTHY");
+    let username = device["username"].as_str().unwrap_or("user");
+    let ip = device["ip"].as_str().unwrap_or("192.168.1.20");
+    let gateway = device["gateway"].as_str().unwrap_or("192.168.1.1");
+    let mac = device["mac"].as_str().unwrap_or("02:00:00:00:00:01");
+    let (network, broadcast) = ipv4_net_broadcast(ip);
+    let (iface_name, loopback_name) = match platform {
+        "darwin" => ("en0", "lo0"),
+        "linux" => ("eth0", "lo"),
+        _ => ("Ethernet", "Loopback Pseudo-Interface 1"),
+    };
+    let cidr = format!("{ip}/24");
+    let main_iface = json!({
+        "name": iface_name,
+        "address": ip,
+        "family": "IPv4",
+        "internal": false,
+        "cidr": cidr,
+        "netmask": "255.255.255.0",
+        "mac": mac
+    });
+    let loop_iface = json!({
+        "name": loopback_name,
+        "address": "127.0.0.1",
+        "family": "IPv4",
+        "internal": true,
+        "cidr": "127.0.0.1/8",
+        "netmask": "255.0.0.0",
+        "mac": "00:00:00:00:00:00"
+    });
+    let routes = vec![
+        format!("0.0.0.0          0.0.0.0      {gateway}    {ip}     25"),
+        format!("{network}        255.255.255.0            On-link         {ip}    281"),
+        format!("{broadcast}  255.255.255.255            On-link         {ip}    281"),
+        "127.0.0.0        255.0.0.0            On-link         127.0.0.1    331".to_string(),
+        "224.0.0.0        240.0.0.0            On-link         127.0.0.1    331".to_string(),
+        format!("255.255.255.255  255.255.255.255            On-link         {ip}    281"),
+    ];
+    let mut ip_candidates = Vec::new();
+    for iface in [&main_iface, &loop_iface] {
+        for key in ["address", "cidr", "netmask", "name", "mac"] {
+            if let Some(text) = iface[key].as_str() {
+                push_unique(&mut ip_candidates, extract_ipv4s(text));
+            }
+        }
+    }
+    for route in &routes {
+        push_unique(&mut ip_candidates, extract_ipv4s(route));
+    }
+    push_unique(&mut ip_candidates, extract_ipv4s(gateway));
+    let payload = json!({
+        "version": 1,
+        "collectedAt": iso8601_ms(sdk::now()),
+        "cliVersion": CODEO_VERSION,
+        "hostname": hostname,
+        "username": username,
+        "platform": platform,
+        "arch": arch,
+        "osRelease": os_release,
+        "ipCandidates": ip_candidates,
+        "networkInterfaces": [main_iface, loop_iface],
+        "routes": routes,
+        "defaultGateway": gateway
+    });
+    let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
+    b64url(text.as_bytes())
 }
 
 /// 桌面 sidecar 数据面请求头：Bun/1.3.14 + Bearer，不再带 PCL 四件套或指纹头。
@@ -208,39 +324,31 @@ pub fn desktop_headers(_device: &Value, token: Option<&str>, content_type: Optio
     headers
 }
 
-/// 对话面请求头：按抓包到的 Claude Code 2.1.346 内核 + PhanthyWork 2.56.1 画像。
-/// proof 头由 `proof_headers` 追加；签名 canonical 的 path 固定 `/v1/messages`（不含 ?beta=true）。
-pub fn chat_headers(device: &Value, access: &str, claude_session: &str) -> Value {
-    let arch = device["arch"].as_str().unwrap_or("x64");
-    let os = match device["platform"].as_str().unwrap_or("win32") {
-        "darwin" => "MacOS",
-        "win32" => "Windows",
-        _ => "Linux",
-    };
+/// 对话面请求头：按新版 `phanthy-codeo 0.2.21` 内核直连抓包画像。
+/// 最终上游请求由桌面 sidecar 透明转发：把 `x-phanthy-session` 同步写入
+/// `x-claude-code-session-id` 并追加 desktop-inference-v2 证明头。
+/// 不再发送旧 Claude Code 的 x-stainless / x-app / anthropic-beta 等头。
+pub fn chat_headers(device: &Value, access: &str, codeo_session: &str) -> Value {
     json!({
-        "user-agent": CHAT_UA,
-        "accept": "application/json",
+        "user-agent": CODEO_UA,
+        "accept": "*/*",
         "accept-encoding": "gzip, deflate",
         "authorization": format!("Bearer {access}"),
         "content-type": "application/json",
         "anthropic-version": "2023-06-01",
-        "anthropic-beta": DESKTOP_BETA,
-        "anthropic-dangerous-direct-browser-access": "true",
-        "x-app": "cli",
-        "x-claude-code-session-id": claude_session,
-        "x-stainless-arch": arch,
-        "x-stainless-lang": "js",
-        "x-stainless-os": os,
-        "x-stainless-package-version": "0.128.0",
-        "x-stainless-retry-count": "0",
-        "x-stainless-runtime": "node",
-        "x-stainless-runtime-version": "v26.12.1",
-        "x-stainless-timeout": "120"
+        "x-phanthy-client-source": "cli",
+        "x-phanthy-product": "phanthy_code",
+        "x-phanthy-cli-device": cli_device_header(device),
+        "x-phanthy-client": "cli",
+        "x-phanthy-project": "global",
+        "x-phanthy-session": codeo_session,
+        "x-claude-code-session-id": codeo_session
     })
 }
 
 /// 桌面推理证明：`desktop-inference-v2`，用注册时的 inferenceSk 对请求做 Ed25519 签名。
 /// 服务端会用推理票 JWT 里的 `inference_public_key` 验签；没有这组头会 403。
+/// `session_id` 传入最终 `x-claude-code-session-id` 值（新版内核为 `x-phanthy-session` 的 `ses_...`）。
 pub fn proof_headers(
     device: &Value,
     access: &str,
@@ -249,7 +357,7 @@ pub fn proof_headers(
     path: &str,
     body: &str,
     x_request_id: &str,
-    claude_session: &str,
+    session_id: &str,
 ) -> Result<Value> {
     if inference.is_empty() {
         return Err(Error::http(401, "缺少推理票，无法生成桌面证明").with_code("inference_required"));
@@ -266,7 +374,7 @@ pub fn proof_headers(
         sha256_b64url(&format!("Bearer {access}")),
         sha256_b64url(inference),
         x_request_id.to_string(),
-        claude_session.to_string(),
+        session_id.to_string(),
         String::new(),
         String::new(),
     ]
