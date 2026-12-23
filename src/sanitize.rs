@@ -879,9 +879,10 @@ fn find_next_open_tag<'a>(lower: &'a str, cursor: usize) -> Option<(usize, usize
         }
         let name = &lower[name_start..pos];
         if is_injected_context_tag(name) {
-            if let Some(gt_relative) = lower[pos..].find('>') {
-                return Some((open_start, pos + gt_relative + 1, name));
-            }
+            // 若该合法开标签后已无任何 '>'，后续任何标签也不可能闭合，直接结束。
+            return lower[pos..]
+                .find('>')
+                .map(|gt_relative| (open_start, pos + gt_relative + 1, name));
         }
         search = pos.max(open_start + 1);
     }
@@ -903,11 +904,34 @@ fn find_close_tag_fast(lower: &str, cursor: usize, tag: &str) -> Option<(usize, 
             pos += 1;
         }
         if pos > name_start && &bytes[name_start..pos] == tag_bytes {
-            if let Some(gt_relative) = lower[pos..].find('>') {
-                let gt = pos + gt_relative;
-                if lower[pos..gt].trim().is_empty() {
-                    return Some((close_start, gt + 1));
+            // 单遍跳过标签名后的空白并找 '>'，避免大量畸形闭合标签反复扫描到同一个 '>'。
+            let mut scan = pos;
+            let mut end = None;
+            while scan < bytes.len() {
+                let byte = bytes[scan];
+                if byte == b'>' {
+                    end = Some(scan + 1);
+                    break;
                 }
+                if byte.is_ascii_whitespace() {
+                    scan += 1;
+                    continue;
+                }
+                if byte >= 0x80 {
+                    let ch = lower[scan..].chars().next().unwrap_or('\0');
+                    if ch.is_whitespace() {
+                        scan += ch.len_utf8();
+                        continue;
+                    }
+                }
+                break;
+            }
+            if let Some(end) = end {
+                return Some((close_start, end));
+            }
+            // 已扫到文本末尾仍没有 '>'，后续不可能再有合法闭合标签。
+            if scan >= bytes.len() {
+                return None;
             }
         }
         search = close_start + 2;
