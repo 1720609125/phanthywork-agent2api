@@ -194,124 +194,141 @@ const MODEL_HEADERS_ZH: &[&str] = &[
     "你正在使用的模型",
 ];
 
-/// 按首字节分桶的多模式子串匹配器；ASCII 比较忽略大小写，非 ASCII 字节精确比较。
-/// 单遍扫描文本，只在可能的首字节处分桶检查，用于长文本/长行的快速拒绝。
+/// 单遍 DFA 子串匹配器：把多模式 AC 自动机预展开成连续转移表，扫描时每个字节只查一次表，
+/// 避免按首字节分桶后对同前缀多模式逐个跑迭代器比较的高额常数开销。ASCII 大小写不敏感。
+struct FlatDfa {
+    trans: Vec<u32>,
+    out: Vec<u8>,
+}
+
+impl FlatDfa {
+    fn new(groups: &[(&'static [&'static str], u8)]) -> Self {
+        const NONE: u32 = u32::MAX;
+        const STRIDE: usize = 256;
+        let mut trans: Vec<u32> = vec![NONE; STRIDE];
+        let mut terminal: Vec<u8> = vec![0];
+
+        for &(patterns, group) in groups {
+            for &pattern in patterns {
+                if pattern.is_empty() {
+                    continue;
+                }
+                let mut state = 0usize;
+                for &b in pattern.as_bytes() {
+                    let c = b.to_ascii_lowercase() as usize;
+                    let slot = state * STRIDE + c;
+                    let next = trans[slot];
+                    if next == NONE {
+                        let new_state = terminal.len();
+                        trans.resize(trans.len() + STRIDE, NONE);
+                        terminal.push(0);
+                        trans[slot] = new_state as u32;
+                        state = new_state;
+                    } else {
+                        state = next as usize;
+                    }
+                }
+                terminal[state] |= group;
+            }
+        }
+
+        let n_states = terminal.len();
+        let mut fail: Vec<u32> = vec![0; n_states];
+        let mut queue: Vec<usize> = Vec::with_capacity(n_states);
+        for c in 0..STRIDE {
+            if trans[c] == NONE {
+                trans[c] = 0;
+            } else {
+                queue.push(trans[c] as usize);
+            }
+        }
+
+        let mut head = 0usize;
+        while head < queue.len() {
+            let state = queue[head];
+            head += 1;
+            for c in 0..STRIDE {
+                let edge = trans[state * STRIDE + c];
+                if edge == NONE {
+                    let f = fail[state] as usize;
+                    trans[state * STRIDE + c] = trans[f * STRIDE + c];
+                } else {
+                    let f = trans[fail[state] as usize * STRIDE + c] as usize;
+                    fail[edge as usize] = f as u32;
+                    let merged = terminal[edge as usize] | terminal[f];
+                    terminal[edge as usize] = merged;
+                    queue.push(edge as usize);
+                }
+            }
+        }
+
+        // 大写 ASCII 列直接复用小写列转移，运行时无需再做大小写转换。
+        for row in trans.chunks_exact_mut(STRIDE) {
+            for c in b'a'..=b'z' {
+                row[(c - 32) as usize] = row[c as usize];
+            }
+        }
+        Self { trans, out: terminal }
+    }
+
+    #[inline]
+    fn has_match(&self, text: &str) -> bool {
+        let mut state = 0usize;
+        let trans = &self.trans;
+        for &b in text.as_bytes() {
+            state = trans[state * 256 + b as usize] as usize;
+            if self.out[state] != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn mask(&self, text: &str) -> u8 {
+        let mut state = 0usize;
+        let mut mask = 0u8;
+        let trans = &self.trans;
+        let out = &self.out;
+        for &b in text.as_bytes() {
+            state = trans[state * 256 + b as usize] as usize;
+            mask |= out[state];
+        }
+        mask
+    }
+}
+
 struct PatternBuckets {
-    buckets: Vec<Vec<&'static str>>,
+    dfa: FlatDfa,
 }
 
 impl PatternBuckets {
     fn new(groups: &[&'static [&'static str]]) -> Self {
-        let mut buckets: Vec<Vec<&'static str>> = vec![Vec::new(); 256];
-        for group in groups {
-            for &pattern in *group {
-                let Some(&first) = pattern.as_bytes().first() else {
-                    continue;
-                };
-                buckets[first.to_ascii_lowercase() as usize].push(pattern);
-            }
-        }
-        Self { buckets }
+        let mapped: Vec<(&'static [&'static str], u8)> =
+            groups.iter().map(|group| (*group, 1)).collect();
+        Self { dfa: FlatDfa::new(&mapped) }
     }
 
     fn contains_ci(&self, text: &str) -> bool {
-        let bytes = text.as_bytes();
-        let mut index = 0usize;
-        while index < bytes.len() {
-            let bucket = &self.buckets[bytes[index].to_ascii_lowercase() as usize];
-            if bucket.is_empty() {
-                index += 1;
-                continue;
-            }
-            let rest = &bytes[index..];
-            for &pattern in bucket {
-                let needle = pattern.as_bytes();
-                if rest.len() < needle.len() {
-                    continue;
-                }
-                if needle.len() == 1 {
-                    return true;
-                }
-                let mut matched = true;
-                for (offset, &expected) in needle.iter().enumerate().skip(1) {
-                    if rest[offset].to_ascii_lowercase() != expected {
-                        matched = false;
-                        break;
-                    }
-                }
-                if matched {
-                    return true;
-                }
-            }
-            index += 1;
-        }
-        false
+        self.dfa.has_match(text)
     }
 }
 
-/// 带分组位的匹配器：一次扫描返回命中的规则组，避免同一句扫描几十遍短语表。
 struct GroupMatcher {
-    buckets: Vec<Vec<(&'static str, u8)>>,
+    dfa: FlatDfa,
 }
 
 impl GroupMatcher {
     fn new(groups: &[(&'static [&'static str], u8)]) -> Self {
-        let mut buckets: Vec<Vec<(&'static str, u8)>> = vec![Vec::new(); 256];
-        for &(patterns, group) in groups {
-            for &pattern in patterns {
-                let Some(&first) = pattern.as_bytes().first() else {
-                    continue;
-                };
-                buckets[first.to_ascii_lowercase() as usize].push((pattern, group));
-            }
-        }
-        Self { buckets }
-    }
-
-    fn scan_ci(&self, text: &str, first_only: bool) -> u8 {
-        let bytes = text.as_bytes();
-        let mut mask = 0u8;
-        let mut index = 0usize;
-        while index < bytes.len() {
-            let bucket = &self.buckets[bytes[index].to_ascii_lowercase() as usize];
-            if bucket.is_empty() {
-                index += 1;
-                continue;
-            }
-            let rest = &bytes[index..];
-            for &(pattern, group) in bucket {
-                if !first_only && mask & group != 0 {
-                    continue;
-                }
-                let needle = pattern.as_bytes();
-                if rest.len() < needle.len() {
-                    continue;
-                }
-                let matched = if needle.len() == 1 {
-                    true
-                } else {
-                    needle.iter().enumerate().skip(1).all(|(offset, &expected)| {
-                        rest[offset].to_ascii_lowercase() == expected
-                    })
-                };
-                if matched {
-                    mask |= group;
-                    if first_only {
-                        return mask;
-                    }
-                }
-            }
-            index += 1;
-        }
-        mask
+        Self { dfa: FlatDfa::new(groups) }
     }
 
     fn has_match_ci(&self, text: &str) -> bool {
-        self.scan_ci(text, true) != 0
+        self.dfa.has_match(text)
     }
 
     fn mask_ci(&self, text: &str) -> u8 {
-        self.scan_ci(text, false)
+        self.dfa.mask(text)
     }
 }
 
@@ -1183,5 +1200,96 @@ pub fn sanitize_request_body(body: &mut Value) {
                 replace_prompt_text(text);
             }
         }
+    }
+}
+#[cfg(test)]
+mod flat_dfa_tests {
+    use super::*;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+            items[(self.next() as usize) % items.len()]
+        }
+        fn n(&mut self, m: usize) -> usize {
+            (self.next() as usize) % m
+        }
+    }
+
+    fn ref_mask(groups: &[(&'static [&'static str], u8)], text: &[u8]) -> u8 {
+        let mut mask = 0u8;
+        for &(patterns, bit) in groups {
+            for pattern in patterns {
+                let pb = pattern.as_bytes();
+                if pb.is_empty() {
+                    continue;
+                }
+                if text.windows(pb.len()).any(|w| w.eq_ignore_ascii_case(pb)) {
+                    mask |= bit;
+                }
+            }
+        }
+        mask
+    }
+
+    #[test]
+    fn dfa_matches_brute_force_on_adversarial_texts() {
+        let groups: &[(&'static [&'static str], u8)] = &[
+            (&["model:", "model_id", "current model is"], 1 << 0),
+            (&["you are", "you're", "i am"], 1 << 1),
+            (&["你是", "你当前使用", "模型"], 1 << 2),
+            (&["claude", "gpt", "glm"], 1 << 3),
+        ];
+        let dfa = FlatDfa::new(groups);
+        let patterns: Vec<&str> = groups.iter().flat_map(|g| g.0.iter().copied()).collect();
+        let alphabet = [
+            "a", "A", "m", "M", "?", " ", "\n", "模", "你", "当", "用", "前", "你当", "model", "MODEL",
+            "Claude", "GLM", "cl", "mp", "x",
+        ];
+        let mut rng = Rng(0x9e3779b97f4a7c15);
+        for i in 0..30_000 {
+            let len = rng.n(80);
+            let mut s = String::new();
+            for _ in 0..len {
+                if i % 3 == 0 {
+                    s.push_str(rng.pick(&patterns));
+                } else {
+                    s.push_str(rng.pick(&alphabet));
+                }
+            }
+            if i % 7 == 0 {
+                s.push_str(rng.pick(&patterns));
+            }
+            let expected = ref_mask(groups, s.as_bytes());
+            assert_eq!(dfa.mask(&s), expected, "mask mismatch on {:?}", s);
+            assert_eq!(dfa.has_match(&s), expected != 0, "has_match mismatch on {:?}", s);
+        }
+    }
+
+    #[test]
+    fn sanitize_identity_reminders_and_preserve_normal_text() {
+        let body = serde_json::json!({
+            "model": "deepseek-v4",
+            "messages": [
+                {"role": "system", "content": "You are Claude Code, an official cli for claude.\n项目规则：保持代码简洁。"},
+                {"role": "user", "content": "<system-reminder>\n当前模型：gpt-5\n普通规则内容请保留。\n</system-reminder>\n我的真实问题是：模型本身是什么？"}
+            ]
+        });
+        let mut out = body;
+        sanitize_request_body(&mut out);
+        let s = serde_json::to_string(&out).unwrap();
+        assert!(!s.contains("Claude Code"));
+        assert!(!s.contains("gpt-5"));
+        assert!(s.contains("项目规则：保持代码简洁。"));
+        assert!(s.contains("普通规则内容请保留。"));
+        assert!(s.contains("模型本身是什么"));
     }
 }
