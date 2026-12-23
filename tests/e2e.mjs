@@ -309,6 +309,11 @@ console.log("== auth.methods");
   check("没有凭据文件登录入口", !methods.some((method) => method.file), JSON.stringify(methods));
   check("网页登录在前", methods[0]?.type === "oauth", JSON.stringify(methods[0]));
   check("手动凭据在后", methods[1]?.type === "api" && methods[1]?.prompts?.[0]?.key === "refreshToken", JSON.stringify(methods[1]));
+  const profilePrompt = (method) => (method?.prompts || []).find((prompt) => prompt.key === "clientProfile");
+  check("两种登录都有客户端画像下拉且默认 macOS Apple Silicon", methods.every((method) => {
+    const prompt = profilePrompt(method);
+    return prompt?.type === "select" && prompt.default === "macos-arm64" && prompt.options?.some((item) => item.value === "macos-arm64") && prompt.options?.some((item) => item.value === "macos-x64") && prompt.options?.some((item) => item.value === "windows-x64");
+  }), JSON.stringify(methods.map((method) => profilePrompt(method))));
 }
 
 console.log("== conversation（/v1/messages 流式 + 会话复用）");
@@ -431,6 +436,16 @@ console.log("== mock 侧校验");
   check("chatCalls 记录 5 次", calls.length === 5, JSON.stringify(calls));
   if (calls.length === 5) {
     check("同会话复用 x-phanthy-session", calls[0].claude === calls[1].claude, JSON.stringify([calls[0], calls[1]]));
+    check("默认画像为 macOS Apple Silicon（Darwin 27.3.0、en0、route -n get default）", calls.every((call) => {
+      const device = call.cliDevice || {};
+      const external = (device.networkInterfaces || []).find((item) => item.internal === false);
+      const loopback = (device.networkInterfaces || []).find((item) => item.internal === true);
+      return device.platform === "darwin" && device.arch === "arm64" && device.osRelease === "27.3.0"
+        && /^MacBook-Pro-[0-9A-F]{6}\.local$/.test(device.hostname || "") && device.username === "user"
+        && external?.name === "en0" && loopback?.name === "lo0"
+        && device.routes?.length === 1 && device.routes[0].startsWith("gateway: ");
+    }), JSON.stringify(calls[0]?.cliDevice));
+    check("账号档案记录默认画像 macos-arm64", host.state.account.secret.device?.clientProfile === "macos-arm64" && host.state.account.secret.device?.osRelease === "27.3.0", JSON.stringify({ clientProfile: host.state.account.secret.device?.clientProfile, osRelease: host.state.account.secret.device?.osRelease }));
     check("不同会话换新 session", calls[2].claude !== calls[0].claude, JSON.stringify([calls[0], calls[2]]));
     check("无 session 按首条消息复用", calls[3].claude === calls[4].claude && calls[3].claude !== calls[0].claude, JSON.stringify([calls[0], calls[3], calls[4]]));
     check("会话 ID 均为 ses_ + 26 base62", calls.every((call) => /^ses_[0-9A-Za-z]{26}$/.test(call.claude)), JSON.stringify(calls.map((call) => call.claude)));
@@ -494,7 +509,190 @@ console.log("== mock 侧校验");
   check("注册走桌面且签名", state.requests.some((item) => item.path === "/api/oauth/desktop-installations/register" && item.ua === "Bun/1.3.14" && item.signed));
   check("推理令牌走桌面且签名", state.requests.some((item) => item.path === "/api/oauth/activities/summary" && item.ua === "Bun/1.3.14" && item.signed));
   check("签到走桌面且签名", state.requests.some((item) => item.path === "/api/oauth/rewards" && item.ua === "Bun/1.3.14" && item.signed));
-  check("对话走新版内核画像且带证明", state.requests.some((item) => item.path === "/v1/messages" && item.query === "" && item.ua === "phanthy-codeo/0.2.21" && item.signed));
+  check("对话走新版内核画像且带证明", state.requests.some((item) => item.path === "/v1/messages" && item.query === "" && item.ua === "phanthy-codeo/0.2.22" && item.signed));
+}
+
+console.log("== 已有账号切换画像（同 installationId 重注册 + 失败回滚）");
+{
+  const switchPort = await new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.once("error", reject);
+    probe.listen(0, "127.0.0.1", () => { const port = probe.address().port; probe.close(() => resolve(port)); });
+  });
+  const switchBase = `http://127.0.0.1:${switchPort}`;
+  const switchMock = spawn(process.execPath, ["tests/mock-server.mjs", String(switchPort), "acct-switch"], { stdio: ["ignore", "pipe", "inherit"] });
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("switch mock 启动超时")), 5000);
+    switchMock.stdout.on("data", (chunk) => { if (String(chunk).includes("mock upstream")) { clearTimeout(timer); resolve(); } });
+    switchMock.once("exit", (code) => { clearTimeout(timer); reject(new Error(`switch mock 异常退出: ${code}`)); });
+  });
+  const switchHost = new Host({
+    secret: { accessToken: "at_switch", refreshToken: "rt_switch_1234567890", expiresAt: 0, baseUrl: switchBase, accountId: "acct-switch", device: {} },
+    public: {},
+  });
+  switchHost.call("models.refresh");
+  const getState = () => JSON.parse(curl({ method: "GET", url: `${switchBase}/__state`, headers: {} }).data.toString("utf8"));
+  const setControl = (value) => curl({
+    method: "POST",
+    url: `${switchBase}/__control`,
+    headers: { "content-type": "application/json" },
+    body: Buffer.from(JSON.stringify(value)).toString("base64"),
+  });
+  const switchTo = (profile) => switchHost.call("admin.action", {
+    action: "profile.switch",
+    account: "acct-switch",
+    payload: { clientProfile: profile },
+  });
+  const ask = (session, content) => {
+    switchHost.state.sse = "";
+    return switchHost.call("conversation", {
+      session,
+      body: {
+        model: "phanthy/claude-sonnet-4.5",
+        messages: [
+          { role: "system", content: "You are phanthy-codeo." },
+          { role: "user", content },
+        ],
+      },
+    });
+  };
+  const warm = ask("conv-e2e-a", "切换画像测试首轮");
+  check("画像切换测试账号首轮对话成功并默认 macos-arm64", !warm.error && switchHost.state.account.secret.device?.clientProfile === "macos-arm64", JSON.stringify(warm).slice(0, 240));
+  if (warm.error) {
+    console.log("  switch mock failures:", JSON.stringify(getState().failures));
+    throw new Error(`switch warmup failed: ${JSON.stringify(warm.error)}`);
+  }
+  const beforeState = getState();
+  const oldSession = beforeState.chatCalls[0].claude;
+  const oldDevice = JSON.parse(JSON.stringify(switchHost.state.account.secret.device));
+  const baseKeys = {
+    installationId: oldDevice.installationId,
+    observationInstallationId: oldDevice.observationInstallationId,
+    identityPk: oldDevice.identityPk,
+    devicePk: oldDevice.devicePk,
+    inferencePk: oldDevice.inferencePk,
+  };
+
+  const toWindows = switchTo("windows-x64");
+  check("切换到 windows-x64 成功", !toWindows.error && toWindows.result?.changed === true, JSON.stringify(toWindows).slice(0, 300));
+  const winDevice = switchHost.state.account.secret.device;
+  check("切换保留同一 installationId、观察 ID 与三把设备密钥", winDevice.installationId === baseKeys.installationId
+    && winDevice.observationInstallationId === baseKeys.observationInstallationId
+    && winDevice.identityPk === baseKeys.identityPk && winDevice.devicePk === baseKeys.devicePk && winDevice.inferencePk === baseKeys.inferencePk,
+  JSON.stringify({ before: baseKeys, after: { installationId: winDevice.installationId, observationInstallationId: winDevice.observationInstallationId, identityPk: winDevice.identityPk } }));
+  check("Windows 画像字段为 10.0.26300 / DESKTOP / user####", winDevice.clientProfile === "windows-x64"
+    && winDevice.platform === "win32" && winDevice.arch === "x64" && winDevice.osRelease === "10.0.26300"
+    && /^DESKTOP-[0-9A-F]{7}$/.test(winDevice.hostname || "") && /^user[0-9a-f]{4}$/.test(winDevice.username || ""),
+  JSON.stringify(winDevice));
+  const afterWinRegister = getState();
+  check("切换后用同一 installationId 重新注册并换新推理票", afterWinRegister.registrations.length === beforeState.registrations.length + 1
+    && afterWinRegister.registrations.at(-1).installationId === baseKeys.installationId
+    && afterWinRegister.registrations.at(-1).platform === "windows"
+    && afterWinRegister.registrations.at(-1).version === "2.56.2"
+    && winDevice.inferenceToken && winDevice.inferenceToken !== oldDevice.inferenceToken,
+  JSON.stringify({ registrations: afterWinRegister.registrations, tokenChanged: winDevice.inferenceToken !== oldDevice.inferenceToken }));
+
+  const askedWin = ask("conv-e2e-a", "切换 Windows 后同会话");
+  check("切换 Windows 画像后对话成功", !askedWin.error, JSON.stringify(askedWin).slice(0, 260));
+  const afterWinChat = getState();
+  const winCall = afterWinChat.chatCalls.at(-1);
+  check("切换画像后同会话换发新 ses_", winCall.claude !== oldSession && /^ses_[0-9A-Za-z]{26}$/.test(winCall.claude), JSON.stringify({ oldSession, newSession: winCall.claude }));
+  check("Windows 对话头为 win32-x64 + route print", winCall.cliDevice?.platform === "win32" && winCall.cliDevice?.arch === "x64"
+    && winCall.cliDevice?.osRelease === "10.0.26300" && winCall.cliDevice?.hostname === winDevice.hostname
+    && winCall.cliDevice?.networkInterfaces?.some((item) => item.name === "Ethernet")
+    && winCall.cliDevice?.routes?.some((line) => line.includes("0.0.0.0"))
+    && afterWinChat.taskQualityBatches.at(-1)?.clientPlatform === "win32-x64",
+  JSON.stringify({ cliDevice: winCall.cliDevice, clientPlatform: afterWinChat.taskQualityBatches.at(-1)?.clientPlatform }));
+
+  const toMacX64 = switchTo("macos-x64");
+  check("切换到 macos-x64 成功", !toMacX64.error && toMacX64.result?.clientProfile === "macos-x64", JSON.stringify(toMacX64).slice(0, 300));
+  const macX64Device = switchHost.state.account.secret.device;
+  check("macos-x64 画像字段为 Darwin 25.7.0 / MacBook-Pro-*.local", macX64Device.platform === "darwin" && macX64Device.arch === "x64"
+    && macX64Device.osRelease === "25.7.0" && /^MacBook-Pro-[0-9A-F]{6}\.local$/.test(macX64Device.hostname || ""),
+  JSON.stringify(macX64Device));
+  const askedMacX64 = ask("conv-e2e-a", "切到 macOS Intel 后同会话");
+  check("切换 macos-x64 后对话成功", !askedMacX64.error, JSON.stringify(askedMacX64).slice(0, 260));
+  const afterMacX64 = getState();
+  const macX64Call = afterMacX64.chatCalls.at(-1);
+  check("macos-x64 对话头与 task_quality 均为 darwin-x64", macX64Call.cliDevice?.platform === "darwin" && macX64Call.cliDevice?.arch === "x64"
+    && macX64Call.cliDevice?.osRelease === "25.7.0" && macX64Call.cliDevice?.hostname === macX64Device.hostname
+    && macX64Call.cliDevice?.networkInterfaces?.some((item) => item.name === "en0")
+    && macX64Call.cliDevice?.routes?.length === 1 && macX64Call.cliDevice.routes[0].startsWith("gateway: ")
+    && afterMacX64.taskQualityBatches.at(-1)?.clientPlatform === "darwin-x64",
+  JSON.stringify({ cliDevice: macX64Call.cliDevice, clientPlatform: afterMacX64.taskQualityBatches.at(-1)?.clientPlatform }));
+
+  const backToArm = switchTo("macos-arm64");
+  check("切回 macos-arm64 成功", !backToArm.error && switchHost.state.account.secret.device.clientProfile === "macos-arm64", JSON.stringify(backToArm).slice(0, 260));
+  const rollbackSnapshot = JSON.stringify(switchHost.state.account.secret);
+  setControl({ failRegister: true });
+  const failedSwitch = switchTo("windows-x64");
+  setControl({ failRegister: false });
+  check("重注册失败时切换返回错误", Boolean(failedSwitch.error), JSON.stringify(failedSwitch).slice(0, 260));
+  check("切换失败回滚：账号设备快照与旧画像完全不变", JSON.stringify(switchHost.state.account.secret) === rollbackSnapshot, "账号 secret 被修改");
+  check("切换失败后仍可继续使用原画像", switchHost.state.account.secret.device.clientProfile === "macos-arm64" && Boolean(switchHost.state.account.secret.device.inferenceToken));
+  const finalState = getState();
+  check("画像切换与回滚全程 mock 校验无失败", finalState.failures.length === 0, JSON.stringify(finalState.failures));
+  switchMock.kill();
+}
+
+console.log("== 新账号登录画像选择与旧账号迁移");
+{
+  const loginHost = new Host({
+    secret: { accessToken: "at_profile", refreshToken: "rt_profile", expiresAt: 0, baseUrl: BASE, accountId: "acct-1", device: {} },
+    public: {},
+  });
+  const started = loginHost.call("login.start", {
+    flow: "flow-profile-x64",
+    payload: { inputs: { name: "demo", clientProfile: "macos-x64" } },
+  });
+  check("网页登录选择 macos-x64 并返回授权地址", !started.error && String(started.result?.url || "").includes("oauth/authorize"), JSON.stringify(started).slice(0, 200));
+  const x64Flow = Object.values(loginHost.state.kv).map((entry) => entry.value).find((value) => value?.flow === "flow-profile-x64");
+  check("登录流程快照保存所选 macos-x64", x64Flow?.clientProfile === "macos-x64", JSON.stringify(x64Flow));
+
+  const defaultLogin = loginHost.call("login.start", { flow: "flow-profile-default", payload: { inputs: { name: "default-demo" } } });
+  check("网页登录未选画像时默认 macos-arm64", !defaultLogin.error, JSON.stringify(defaultLogin).slice(0, 200));
+  const defaultFlow = Object.values(loginHost.state.kv).map((entry) => entry.value).find((value) => value?.flow === "flow-profile-default");
+  check("登录流程快照默认 macos-arm64", defaultFlow?.clientProfile === "macos-arm64", JSON.stringify(defaultFlow));
+
+  const badLogin = loginHost.call("login.start", { flow: "flow-profile-bad", payload: { inputs: { clientProfile: "beos-x86" } } });
+  check("登录选择未知画像被拒绝", Boolean(badLogin.error) && /不支持的客户端画像/.test(badLogin.error?.message || ""), JSON.stringify(badLogin));
+
+  const legacyPort = await new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.once("error", reject);
+    probe.listen(0, "127.0.0.1", () => { const port = probe.address().port; probe.close(() => resolve(port)); });
+  });
+  const legacyBase = `http://127.0.0.1:${legacyPort}`;
+  const legacyMock = spawn(process.execPath, ["tests/mock-server.mjs", String(legacyPort), "acct-legacy"], { stdio: ["ignore", "pipe", "inherit"] });
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("legacy mock 启动超时")), 5000);
+    legacyMock.stdout.on("data", (chunk) => { if (String(chunk).includes("mock upstream")) { clearTimeout(timer); resolve(); } });
+    legacyMock.once("exit", (code) => { clearTimeout(timer); reject(new Error(`legacy mock 异常退出: ${code}`)); });
+  });
+  const legacyDevice = {
+    platform: "win32", arch: "x64", osRelease: "10.0.22631", hostname: "DESKTOP-LEGACY1",
+    username: "userab12", ip: "192.168.50.30", gateway: "192.168.50.1", mac: "02:11:22:33:44:55",
+  };
+  const legacyHost = new Host({
+    secret: { accessToken: "at_legacy", refreshToken: "rt_legacy_1234567890", expiresAt: 0, baseUrl: legacyBase, accountId: "acct-legacy", device: legacyDevice },
+    public: {},
+  });
+  legacyHost.call("models.refresh");
+  legacyHost.state.sse = "";
+  const legacyAsk = legacyHost.call("conversation", {
+    session: "conv-legacy",
+    body: { model: "phanthy/claude-sonnet-4.5", messages: [{ role: "system", content: "You are phanthy-codeo." }, { role: "user", content: "旧账号迁移" }] },
+  });
+  const migrated = legacyHost.state.account?.secret?.device || {};
+  check("旧 Windows 账号按原平台迁移为 windows-x64 且保留原字段", !legacyAsk.error && migrated.clientProfile === "windows-x64"
+    && migrated.platform === "win32" && migrated.osRelease === "10.0.22631"
+    && migrated.hostname === "DESKTOP-LEGACY1" && migrated.ip === "192.168.50.30" && migrated.gateway === "192.168.50.1"
+    && migrated.mac === "02:11:22:33:44:55", JSON.stringify({ error: legacyAsk.error, migrated }));
+  const legacyState = JSON.parse(curl({ method: "GET", url: `${legacyBase}/__state`, headers: {} }).data.toString("utf8"));
+  const legacyCall = legacyState.chatCalls?.[0] || {};
+  check("旧账号迁移后请求头保留原 Windows 指纹", legacyCall.cliDevice?.platform === "win32" && legacyCall.cliDevice?.osRelease === "10.0.22631"
+    && legacyCall.cliDevice?.hostname === "DESKTOP-LEGACY1" && legacyState.failures?.length === 0, JSON.stringify({ failures: legacyState.failures, cliDevice: legacyCall.cliDevice }));
+  legacyMock.kill();
 }
 
 mock.kill();

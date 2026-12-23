@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.9
+
+- 客户端版本全量对齐 PhanthyWork 桌面端 2.56.2 / `phanthy-codeo 0.2.22`：注册版本、`task_quality.clientVersion`、sidecar `Bun/1.3.14` 与对话 UA `phanthy-codeo/0.2.22` 同步更新；`desktop-inference-v2` 十二段 canonical 与请求结构不变。
+- 新增三套可选客户端画像：`macos-arm64`（默认，Darwin 27.3.0）、`macos-x64`（Apple Silicon 停更后 Intel 最高 macOS 26，Darwin 25.7.0）、`windows-x64`（Windows 11 26H2，10.0.26300）。
+- 登录表单（网页登录 / 手动凭据）新增「客户端画像（协议）」下拉；新账号按所选画像建档，不选默认 macOS Apple Silicon。
+- 已有账号支持 `admin.action`：`profile.switch`（兼容 `clientProfile.switch` / `account.profile.switch`，payload `clientProfile`）与 `profile.list`。切换保留同一 `installationId`、三把设备密钥与 `observationInstallationId`，清空旧推理票后用同一设备重新注册并换票；任一步失败不写入新快照，保留原画像与旧票。
+- 旧账号按现有 `platform` / `arch` 自动补写 `clientProfile`（`darwin-arm64` → `macos-arm64`、`darwin-x64` → `macos-x64`、其他 → `windows-x64`），保留原 `osRelease` / `hostname` / 网络字段等已注册数据，不自动换 OS。
+- macOS 画像伪造并持久化完整网络信息：`en0` / `lo0`、同网段 IPv4、`255.255.255.0`、本地管理单播 MAC、默认网关、`MacBook-Pro-XXXXXX.local` 主机名与 `user` 用户名；`x-phanthy-cli-device.routes` 按平台分支为 `route -n get default` 的过滤结果（`gateway: x.x.x.1`），不再复用 Windows `route print`。
+- 修复 `runtime_platform()` 仅匹配 `mac` 导致其余平台回落 `win32` 的误判。
+- `codeo_session` 状态 schema 升级为 3，绑定 `installationId` + `accountScope` + `clientProfile`；切换画像后同一对话自动换发新 `ses_`，旧 schema 自动迁移。
+- 修复大体积会话触发「插件运行资源已达上限」：`sanitize.rs` 标签扫描改为单遍解析、身份规则按首字节分桶单遍匹配、`Cow` 惰性输出与零拷贝窗口匹配；3.43 MB / 705 个 `<system-reminder>` 块全链路压测通过，清洗仍保持在 `task_quality` 预检与 `/v1/messages` 之前。
+- mock / E2E 新增默认画像、三画像切换、同 installationId 重注册、换票、会话换发、失败回滚、登录画像选择与旧账号迁移断言，全部通过。
+
 ## 0.1.8
 
 - 修复 Issue #1：体验版钱包 `availablePoints=0` 但套餐仍有 3000 积分时被宿主默认余额守卫误跳过。`available` / `totalLeft` 在钱包为 0 时回退到 `availableBySource`（无则 `sourceSummaries - reservedPoints`）汇总；钱包有可用积分时优先保留钱包值，继续扣减 `reservedPoints`。

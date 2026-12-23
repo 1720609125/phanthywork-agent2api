@@ -1,4 +1,4 @@
-//! 对话：按 PhanthyWork 新版内核 `phanthy-codeo 0.2.21` 画像请求 `/v1/messages`，
+//! 对话：按 PhanthyWork 新版内核 `phanthy-codeo 0.2.22` 画像请求 `/v1/messages`，
 //! 解析上游 SSE 改写为 OpenAI Chat 分片，并在结束后补发桌面伴随上报。
 
 use agent2api_wasm_sdk::{self as sdk, http, json, Result, Value};
@@ -12,7 +12,7 @@ use crate::util::{pick_num, pick_str, random_codeo_session, random_hex, random_u
 const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 1024 * 1024;
 const SESSION_STATE_KEY: &str = "session";
-const SESSION_STATE_SCHEMA: u32 = 2;
+const SESSION_STATE_SCHEMA: u32 = 3;
 const SESSION_TTL_MS: i64 = 86_400_000;
 const MESSAGES_PATH: &str = "/v1/messages";
 const CODEO_MAX_OUTPUT_TOKENS: i64 = 128_000;
@@ -39,7 +39,7 @@ pub fn conversation(params: &Value) -> Result<Value> {
     let record = sdk::account()?;
     let original = record["secret"].clone();
     let mut secret = original.clone();
-    // 对话使用桌面推理票 + desktop-inference-v2 证明，请求画像与 PhanthyWork 2.56.1 一致。
+    // 对话使用桌面推理票 + desktop-inference-v2 证明，请求画像与 PhanthyWork 2.56.2 一致。
     let inference = api::prepare(&mut secret, &original, &token, false)?;
     if let Err(error) = companion::preflight(&secret, &token) {
         if error.status == Some(401) {
@@ -114,19 +114,20 @@ fn conversation_key(params: &Value, body: &Value) -> Option<String> {
     Some(format!("f:{}", &digest[..32]))
 }
 
-/// 每个会话固定一个新版 codeo 会话 ID（`ses_` + 26 base62），并绑定当前账号/设备：
-/// 状态记录 `installationId` 与 `accountScope`，任一变化都重新生成，
-/// 避免旧账号的会话 ID 串到新账号的 /v1/messages 请求和 task_quality 上报。
-/// 旧版 UUID 状态（schema 1）视为不兼容，自动换新。24h TTL。
+/// 每个会话固定一个新版 codeo 会话 ID（`ses_` + 26 base62），并绑定当前账号/设备/画像：
+/// 状态记录 `installationId`、`accountScope` 与 `clientProfile`，任一变化都重新生成，
+/// 避免旧账号或旧画像的会话 ID 串到新请求和 task_quality 上报。
+/// 旧版 UUID 状态（schema 1/2）视为不兼容，自动换新。24h TTL。
 fn codeo_session(key: &str, device: &Value) -> Result<String> {
     let installation = device["installationId"].as_str().unwrap_or("");
     let account_scope = device["accountScope"].as_str().unwrap_or("");
+    let client_profile = crate::profile::current(device);
     let fresh = || -> Result<String> { random_codeo_session() };
     let snap = match sdk::state::conversation_get(key, SESSION_STATE_KEY, SESSION_STATE_SCHEMA) {
         Ok(snap) => snap,
         Err(_) => return fresh(),
     };
-    if let Some(session) = existing_session(&snap, installation, account_scope) {
+    if let Some(session) = existing_session(&snap, installation, account_scope, client_profile) {
         let _ = sdk::state::conversation_compare_exchange(
             key,
             SESSION_STATE_KEY,
@@ -141,7 +142,8 @@ fn codeo_session(key: &str, device: &Value) -> Result<String> {
     let value = json!({
         "codeo": session,
         "installationId": installation,
-        "accountScope": account_scope
+        "accountScope": account_scope,
+        "clientProfile": client_profile
     });
     if sdk::state::conversation_compare_exchange(
         key,
@@ -157,7 +159,7 @@ fn codeo_session(key: &str, device: &Value) -> Result<String> {
     }
     // 并发首轮：另一个请求先写入了，只有绑定一致才复用它。
     if let Ok(latest) = sdk::state::conversation_get(key, SESSION_STATE_KEY, SESSION_STATE_SCHEMA) {
-        if let Some(session) = existing_session(&latest, installation, account_scope) {
+        if let Some(session) = existing_session(&latest, installation, account_scope, client_profile) {
             return Ok(session);
         }
     }
@@ -168,12 +170,14 @@ fn existing_session(
     snap: &sdk::state::Snapshot,
     installation: &str,
     account_scope: &str,
+    client_profile: &str,
 ) -> Option<String> {
     if !snap.compatible || installation.is_empty() || account_scope.is_empty() {
         return None;
     }
     if snap.value["installationId"].as_str() != Some(installation)
         || snap.value["accountScope"].as_str() != Some(account_scope)
+        || snap.value["clientProfile"].as_str() != Some(client_profile)
     {
         return None;
     }
@@ -277,7 +281,7 @@ fn attempt(
     }
 }
 
-/// 新版内核请求体按 `phanthy-codeo 0.2.21` + `@ai-sdk/anthropic` 的最终出站形态：
+/// 新版内核请求体按 `phanthy-codeo 0.2.22` + `@ai-sdk/anthropic` 的最终出站形态：
 /// - `/v1/messages` 无 `?beta=true`；`stream: true`；
 /// - `max_tokens = min(模型目录输出上限, 128000)`；
 /// - `thinking: {"type":"adaptive"}` + `output_config: {"effort": ...}`（新版不再带 display/context_management/metadata）；

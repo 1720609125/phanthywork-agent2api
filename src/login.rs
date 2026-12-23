@@ -66,7 +66,14 @@ pub fn flow_of(params: &Value) -> String {
 
 pub fn start(params: &Value) -> Result<Value> {
     let flow = flow_of(params);
-    let name = pick_str(&params["payload"]["inputs"], &["name"]);
+    let inputs = &params["payload"]["inputs"];
+    let name = pick_str(inputs, &["name"]);
+    let requested_profile = pick_str(inputs, &["clientProfile", "profile"]);
+    let client_profile = if requested_profile.trim().is_empty() {
+        crate::profile::DEFAULT_PROFILE
+    } else {
+        crate::profile::parse(&requested_profile)?.id
+    };
     let verifier = crate::util::random_b64url(32)?;
     let challenge = b64url(&Sha256::digest(verifier.as_bytes()));
     // 宿主用 state == flow 判断回调属于哪一轮；这里必须复用 flow，不能另生成随机值。
@@ -92,7 +99,8 @@ pub fn start(params: &Value) -> Result<Value> {
             "state": state,
             "verifier": verifier,
             "redirect_uri": CALLBACK,
-            "name": name
+            "name": name,
+            "clientProfile": client_profile
         }),
     )?;
     let url = format!(
@@ -158,7 +166,13 @@ pub fn callback(params: &Value) -> Result<Value> {
     } else {
         Some(explicit)
     };
-    finish_with_code(&code, state.as_deref(), "")
+    let requested_profile = pick_str(&params["payload"]["inputs"], &["clientProfile", "profile"]);
+    finish_with_code_profile(
+        &code,
+        state.as_deref(),
+        "",
+        (!requested_profile.trim().is_empty()).then_some(requested_profile.as_str()),
+    )
 }
 
 pub fn submit(params: &Value) -> Result<Value> {
@@ -166,7 +180,12 @@ pub fn submit(params: &Value) -> Result<Value> {
 }
 
 /// 用当前流程里的 verifier 换账号，成功后清状态。授权码来自更早的页面时给出明确提示。
-pub fn finish_with_code(code: &str, state: Option<&str>, name: &str) -> Result<Value> {
+pub fn finish_with_code_profile(
+    code: &str,
+    state: Option<&str>,
+    name: &str,
+    profile_override: Option<&str>,
+) -> Result<Value> {
     let snapshot = snapshot()?;
     if !active(&snapshot) {
         return Err(Error::http(400, "没有进行中的网页登录：请先点「网页登录」打开授权页，再回来粘贴完成页地址"));
@@ -175,9 +194,15 @@ pub fn finish_with_code(code: &str, state: Option<&str>, name: &str) -> Result<V
     let _ = (expected, state); // 宿主比较 state==flow 后才把回调送到这里；这里不再二次拦截
     let verifier = snapshot.value["verifier"].as_str().unwrap_or("").to_string();
     let flow_name = snapshot.value["name"].as_str().unwrap_or("").to_string();
+    let snapshot_profile = snapshot.value["clientProfile"].as_str().unwrap_or("");
+    let client_profile = profile_override
+        .filter(|text| !text.trim().is_empty())
+        .or_else(|| (!snapshot_profile.trim().is_empty()).then_some(snapshot_profile))
+        .unwrap_or(crate::profile::DEFAULT_PROFILE);
+    let client_profile = crate::profile::parse(client_profile)?.id;
     let device = {
         let mut device = json!({});
-        device::ensure_device(&mut device)?;
+        device::ensure_device_with_profile(&mut device, Some(client_profile))?;
         device::ensure_keys(&mut device)?;
         device
     };

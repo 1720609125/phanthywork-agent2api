@@ -1,9 +1,11 @@
 //! PhanthyWork provider plugin for Agent2API.
 //!
 //! 与参考实现的取舍：
-//! - 身份只有一套（PhanthyWork 桌面端 2.56.1 + Claude Code 2.1.346 内核），数据面、对话面与伴随上报统一客户端画像；
+//! - 身份对齐 PhanthyWork 桌面端 2.56.2 + `phanthy-codeo` 0.2.22 内核，支持
+//!   `windows-x64` / `macos-arm64`（默认） / `macos-x64` 三套可选客户端画像；
 //! - 登录默认无头粘贴（`code=true`），不依赖宿主把插件当本机应用；
 //! - 设备注册与换票放在账号锁里，并发对话不重复注册；
+//! - 已有账号可按同一 installationId 重新注册切换画像，失败保留原设备快照；
 //! - 409 保留原状态码与独立错误码，不在对话时才"假装 403"。
 
 mod account;
@@ -14,6 +16,7 @@ mod checkin;
 mod companion;
 mod device;
 mod login;
+mod profile;
 mod sanitize;
 mod usage;
 mod util;
@@ -69,6 +72,26 @@ fn handle(method: &str, params: Value) -> Result<Value> {
             params["payload"]["locale"].as_str().unwrap_or("zh-CN"),
         )),
         "admin.action" if params["action"] == "quota.sources" => Ok(json!([])),
+        "admin.action"
+            if params["action"] == "profile.list" || params["action"] == "clientProfile.list" =>
+        {
+            Ok(json!({
+                "default": profile::DEFAULT_PROFILE,
+                "profiles": profile::PROFILES.iter().map(|item| profile::summary(item.id)).collect::<Vec<_>>()
+            }))
+        }
+        "admin.action"
+            if params["action"] == "profile.switch"
+                || params["action"] == "clientProfile.switch"
+                || params["action"] == "account.profile.switch" =>
+        {
+            let requested = params["payload"]["clientProfile"]
+                .as_str()
+                .or_else(|| params["payload"]["profile"].as_str())
+                .or_else(|| params["payload"].as_str())
+                .unwrap_or("");
+            api::switch_profile(requested)
+        }
         "account.normalize" => account::normalize(&params),
         "account.view" => Ok(account::view(&params["secret"])),
         "account.identity" => Ok(json!(account::identity(&params["secret"])?)),

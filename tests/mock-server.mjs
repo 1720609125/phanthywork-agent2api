@@ -1,4 +1,4 @@
-// 本地 mock 上游：按 PhanthyWork 桌面端 + 新版 phanthy-codeo 0.2.21 内核画像校验对话与伴随上报。
+// 本地 mock 上游：按 PhanthyWork 桌面端 2.56.2 + 新版 phanthy-codeo 0.2.22 内核画像校验对话与伴随上报。
 // 覆盖 /v1/messages（无 beta=true）头/体/证明、request-id、usage/requests、task_quality、response_feedback。
 import http from "node:http";
 import crypto from "node:crypto";
@@ -7,7 +7,8 @@ const port = Number(process.argv[2] || 8899);
 const ACCOUNT_ID = process.argv[3] || "acct-1";
 const TRIAL = process.argv[4] === "trial";
 const RESERVED = process.argv[4] === "reserved";
-const CODEO_UA = "phanthy-codeo/0.2.21";
+const CODEO_UA = "phanthy-codeo/0.2.22";
+const APP_VERSION = "2.56.2";
 const LEGACY_CLAUDE_HEADERS = [
   "anthropic-beta",
   "anthropic-dangerous-direct-browser-access",
@@ -38,6 +39,9 @@ const state = {
   taskQualityPreflights: 0,
   taskQualityRejected: 0,
   failTaskQuality: false,
+  failRegister: false,
+  registrations: [],
+  currentPlatform: null,
   feedbackChecked: 0,
   usageReported: [],
   taskQualityBatches: [],
@@ -143,6 +147,50 @@ function isIsoMs(text) {
   return typeof text === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(text);
 }
 
+function cliDeviceLooksValid(cliDevice) {
+  if (!cliDevice) return false;
+  const isMac = cliDevice.platform === "darwin";
+  const isWin = cliDevice.platform === "win32";
+  if (!isMac && !isWin) return false;
+  if (!["arm64", "x64"].includes(cliDevice.arch)) return false;
+  if (isMac && !/^\d+\.\d+\.\d+$/.test(cliDevice.osRelease || "")) return false;
+  if (isWin && (cliDevice.arch !== "x64" || !/^10\.0\.\d{5}$/.test(cliDevice.osRelease || ""))) return false;
+  const hostnameOk = isMac
+    ? /^MacBook-Pro-[0-9A-Za-z-]+\.local$/.test(cliDevice.hostname || "")
+    : /^DESKTOP-[0-9A-Za-z]+$/.test(cliDevice.hostname || "");
+  const usernameOk = isMac ? cliDevice.username === "user" : /^user[0-9a-zA-Z]+$/.test(cliDevice.username || "");
+  const external = (cliDevice.networkInterfaces || []).find((item) => item.internal === false);
+  const loopback = (cliDevice.networkInterfaces || []).find((item) => item.internal === true);
+  const routesOk = Array.isArray(cliDevice.routes) && cliDevice.routes.length > 0
+    && (isMac
+      ? cliDevice.routes.every((line) => typeof line === "string" && !line.includes("On-link")) && cliDevice.routes.some((line) => line.startsWith("gateway: "))
+      : cliDevice.routes.some((line) => String(line).includes("0.0.0.0")) && cliDevice.routes.some((line) => String(line).includes("On-link")));
+  return cliDevice.version === 1
+    && cliDevice.cliVersion === "0.2.22"
+    && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(cliDevice.collectedAt || "")
+    && hostnameOk
+    && usernameOk
+    && isIsoMs(cliDevice.collectedAt)
+    && Array.isArray(cliDevice.ipCandidates)
+    && cliDevice.ipCandidates.length > 0
+    && cliDevice.ipCandidates.every((ip) => /^\d{1,3}(\.\d{1,3}){3}$/.test(ip))
+    && Array.isArray(cliDevice.networkInterfaces)
+    && cliDevice.networkInterfaces.length >= 2
+    && Boolean(external)
+    && external.name === (isMac ? "en0" : "Ethernet")
+    && external.family === "IPv4"
+    && typeof external.address === "string"
+    && typeof external.cidr === "string"
+    && external.netmask === "255.255.255.0"
+    && /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/.test(external.mac || "")
+    && Boolean(loopback)
+    && loopback.name === (isMac ? "lo0" : "Loopback Pseudo-Interface 1")
+    && loopback.address === "127.0.0.1"
+    && routesOk
+    && typeof cliDevice.defaultGateway === "string"
+    && /^\d{1,3}(\.\d{1,3}){3}$/.test(cliDevice.defaultGateway);
+}
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://127.0.0.1:${port}`);
   const path = url.pathname;
@@ -174,7 +222,8 @@ const server = http.createServer(async (req, res) => {
   try {
     if (path === "/__control") {
       if (typeof body.failTaskQuality === "boolean") state.failTaskQuality = body.failTaskQuality;
-      return json(res, 200, { failTaskQuality: state.failTaskQuality });
+      if (typeof body.failRegister === "boolean") state.failRegister = body.failRegister;
+      return json(res, 200, { failTaskQuality: state.failTaskQuality, failRegister: state.failRegister });
     }
     if (path === "/oauth/token") {
       return json(res, 200, { access_token: accessJwt(), refresh_token: "rt_next_456", expires_in: 1800, token_type: "Bearer" });
@@ -183,15 +232,28 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { account: { uuid: ACCOUNT_ID, email: "demo@example.com", name: "Demo" } });
     }
     if (path === "/api/oauth/desktop-installations/register") {
+      if (state.failRegister) {
+        return json(res, 500, { error: { message: "simulated register failure" } });
+      }
       state.identityPk = body.public_key;
       state.devicePk = body.device_public_key;
       state.inferencePk = body.inference_public_key;
       const pubDer = Buffer.from(body.public_key, "base64url");
       const installation = "di_" + b64u(crypto.createHash("sha256").update(pubDer.subarray(12)).digest());
       state.installationId = installation;
-      if (body.edition !== "phanthy_work" || body.version !== "2.56.1") {
+      if (body.edition !== "phanthy_work" || body.version !== APP_VERSION) {
         state.failures.push(`设备注册版本/版本类型异常: ${body.edition}/${body.version}`);
       }
+      if (!["windows", "macos", "linux"].includes(body.platform)) {
+        state.failures.push(`设备注册 platform 异常: ${body.platform}`);
+      }
+      state.currentPlatform = body.platform;
+      state.registrations.push({
+        platform: body.platform,
+        version: body.version,
+        installationId: installation,
+        idempotency: req.headers["idempotency-key"] || "",
+      });
       const canonical = [
         "desktop-device-v1",
         ACCOUNT_ID,
@@ -395,8 +457,13 @@ const server = http.createServer(async (req, res) => {
       const expectedOwnerKey = crypto.createHash("sha256").update(JSON.stringify(["task-quality", ACCOUNT_ID])).digest("hex");
       if (body.ownerKey !== expectedOwnerKey) metaProblems.push("ownerKey 与 access_token.sub 不匹配");
       if (body.product !== "phanthy_work") metaProblems.push("product");
-      if (body.clientVersion !== "2.56.1") metaProblems.push("clientVersion");
-      if (body.clientPlatform !== "win32-x64") metaProblems.push("clientPlatform");
+      if (body.clientVersion !== APP_VERSION) metaProblems.push("clientVersion");
+      const allowedPlatforms = state.currentPlatform === "windows"
+        ? ["win32-x64"]
+        : state.currentPlatform === "macos"
+          ? ["darwin-arm64", "darwin-x64"]
+          : ["win32-x64", "darwin-arm64", "darwin-x64", "linux-x64"];
+      if (!allowedPlatforms.includes(body.clientPlatform)) metaProblems.push("clientPlatform");
       const uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
       if (!uuidV4.test(body.installationId || "")) {
         metaProblems.push("installationId 非独立 UUIDv4");
@@ -488,27 +555,7 @@ const server = http.createServer(async (req, res) => {
         sessionFormat: /^ses_[0-9A-Za-z]{26}$/.test(codeoSession),
         sessionMirror: claudeSession === codeoSession,
         requestUuid: /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(phanthyRequest),
-        cliDevice:
-          Boolean(cliDevice) &&
-          cliDevice.version === 1 &&
-          cliDevice.cliVersion === "0.2.21" &&
-          /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(cliDevice.collectedAt || "") &&
-          /^DESKTOP-/.test(cliDevice.hostname || "") &&
-          typeof cliDevice.username === "string" &&
-          cliDevice.platform === "win32" &&
-          cliDevice.arch === "x64" &&
-          typeof cliDevice.osRelease === "string" &&
-          Array.isArray(cliDevice.ipCandidates) &&
-          cliDevice.ipCandidates.length > 0 &&
-          cliDevice.ipCandidates.every((ip) => /^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) &&
-          Array.isArray(cliDevice.networkInterfaces) &&
-          cliDevice.networkInterfaces.length >= 2 &&
-          cliDevice.networkInterfaces.some((item) => item.internal === false && item.family === "IPv4" && typeof item.address === "string" && typeof item.cidr === "string" && typeof item.netmask === "string" && typeof item.mac === "string") &&
-          cliDevice.networkInterfaces.some((item) => item.internal === true && item.address === "127.0.0.1") &&
-          Array.isArray(cliDevice.routes) &&
-          cliDevice.routes.length > 0 &&
-          typeof cliDevice.defaultGateway === "string" &&
-          /^\d{1,3}(\.\d{1,3}){3}$/.test(cliDevice.defaultGateway),
+        cliDevice: cliDeviceLooksValid(cliDevice),
         proofHeaders: Boolean(req.headers["x-phanthy-desktop-session"]) && Boolean(req.headers["x-phanthy-proof-signature"]),
         stream: body.stream === true,
         maxTokensFromCatalog: body.max_tokens === 64000,
@@ -546,6 +593,7 @@ const server = http.createServer(async (req, res) => {
         messageBlocks,
         cachedMessage,
         cachedSystem,
+        cliDevice,
         systemText,
         messageTexts,
       });
@@ -575,6 +623,9 @@ const server = http.createServer(async (req, res) => {
         taskQualityPreflights: state.taskQualityPreflights,
         taskQualityRejected: state.taskQualityRejected,
         failTaskQuality: state.failTaskQuality,
+        failRegister: state.failRegister,
+        registrations: state.registrations,
+        currentPlatform: state.currentPlatform,
         feedbackChecked: state.feedbackChecked,
         legacyHeadersSeen: state.legacyHeadersSeen,
         usageReported: state.usageReported,

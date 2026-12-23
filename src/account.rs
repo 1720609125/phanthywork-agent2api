@@ -63,7 +63,10 @@ pub fn methods(locale: &str) -> Value {
     json!({ "methods": [
         {
             "methodIndex": 0, "type": "oauth", "label": login_label,
-            "prompts": [{ "key": "name", "type": "text", "label": "备注名", "optional": true }],
+            "prompts": [
+                { "key": "name", "type": "text", "label": "备注名", "optional": true },
+                crate::profile::select_prompt(locale)
+            ],
             "browserMode": "choice", "manualCallback": true,
             "callbackInput": "url", "validatesCallback": true,
             "captureCallback": false, "loopbackTargets": [],
@@ -71,7 +74,10 @@ pub fn methods(locale: &str) -> Value {
         },
         {
             "methodIndex": 1, "type": "api", "label": token_label,
-            "prompts": [{ "key": "refreshToken", "type": "text", "label": token_placeholder, "optional": false }],
+            "prompts": [
+                { "key": "refreshToken", "type": "text", "label": token_placeholder, "optional": false },
+                crate::profile::select_prompt(locale)
+            ],
             "instructions": token_hint
         }
     ]})
@@ -94,10 +100,16 @@ pub fn normalize(params: &Value) -> Result<Value> {
         return Err(Error::http(400, "请粘贴 refresh_token、credentials.json 或授权码"));
     }
     let name = pick_str(params, &["name"]);
+    let client_profile = pick_str(&form, &["clientProfile", "profile"]);
     // 形如授权码/回跳地址时交给登录流程（它持有 PKCE verifier）。
     if raw.contains("code=") || raw.contains('#') || raw.starts_with("http") {
         if let Some(code) = crate::login::code_from_input(&raw) {
-            return crate::login::finish_with_code(&code, crate::login::state_from_input(&raw).as_deref(), &name);
+            return crate::login::finish_with_code_profile(
+                &code,
+                crate::login::state_from_input(&raw).as_deref(),
+                &name,
+                (!client_profile.trim().is_empty()).then_some(client_profile.as_str()),
+            );
         }
     }
     let refresh = extract_refresh(&raw)?;
@@ -105,11 +117,17 @@ pub fn normalize(params: &Value) -> Result<Value> {
         return Err(Error::http(400, "refresh_token 长度异常，请确认复制完整"));
     }
     // 裸串也可能正好是授权码：刷新失败时再按授权码试一次。
-    match exchange_refresh(&refresh, &name, BASE, None) {
+    let profile_choice = if client_profile.is_empty() { None } else { Some(client_profile.as_str()) };
+    match exchange_refresh(&refresh, &name, BASE, None, profile_choice) {
         Ok(account) => Ok(account),
         Err(error) => {
             if let Some(code) = crate::login::code_from_input(&raw) {
-                if let Ok(value) = crate::login::finish_with_code(&code, crate::login::state_from_input(&raw).as_deref(), &name) {
+                if let Ok(value) = crate::login::finish_with_code_profile(
+                    &code,
+                    crate::login::state_from_input(&raw).as_deref(),
+                    &name,
+                    profile_choice,
+                ) {
                     return Ok(value);
                 }
             }
@@ -155,12 +173,13 @@ pub fn exchange_refresh(
     name: &str,
     base: &str,
     device: Option<&Value>,
+    client_profile: Option<&str>,
 ) -> Result<Value> {
     let mut device = match device {
         Some(device) if device.is_object() => device.clone(),
         _ => json!({}),
     };
-    device::ensure_device(&mut device)?;
+    device::ensure_device_with_profile(&mut device, client_profile)?;
     device::ensure_keys(&mut device)?;
     let body = format!(
         "grant_type=refresh_token&refresh_token={}&client_id={}&scope={}",
@@ -249,7 +268,7 @@ pub fn ensure(force: bool) -> Result<String> {
         .filter(|text| !text.is_empty())
         .ok_or_else(|| Error::http(401, "账号缺少 refresh_token，请重新登录").with_code("login_required"))?
         .to_string();
-    let mut fresh = exchange_refresh(&refresh, "", &api::base(&secret), secret["device"].as_object().map(|_| &secret["device"]))?;
+    let mut fresh = exchange_refresh(&refresh, "", &api::base(&secret), secret["device"].as_object().map(|_| &secret["device"]), None)?;
     let mut next = fresh["secret"].clone();
     // 保留原设备档案，避免续期后指纹漂移。
     if secret["device"].is_object() && next["device"].as_object().map(|object| object.is_empty()).unwrap_or(true) {

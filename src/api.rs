@@ -203,11 +203,22 @@ pub fn prepare(
     force_inference: bool,
 ) -> Result<String> {
     let _lock = sdk::AccountLock::acquire()?;
+    let before = secret["device"].clone();
+    let inference = ensure_active(secret, token, force_inference)?;
+    if secret["device"] != before {
+        let _ = sdk::host(
+            "account.update",
+            json!({ "expect": original, "secret": secret.clone(), "public": view(secret) }),
+        );
+    }
+    Ok(inference)
+}
+
+/// 只执行设备补全、注册与换推理票，不写账号存储；失败时调用方仍保留原快照。
+pub fn ensure_active(secret: &mut Value, token: &str, force_inference: bool) -> Result<String> {
     let mut device = secret["device"].clone();
-    let before = device.clone();
     device::ensure_device(&mut device)?;
     device::ensure_keys(&mut device)?;
-    let mut dirty = device != before;
 
     if device["accountScope"]
         .as_str()
@@ -220,66 +231,149 @@ pub fn prepare(
             return Err(Error::http(502, "账号档案缺少 account.uuid，无法建立设备身份"));
         }
         device["accountScope"] = json!(scope);
-        dirty = true;
     }
 
-    secret["device"] = device.clone();
-    if device["registeredAt"].as_i64().unwrap_or(0) == 0 {
-        let timestamp = sdk::now();
-        let nonce = random_b64url(24)?;
-        let body = register_body(&device, timestamp, &nonce)?;
-        let idempotency = format!("register:{}", device["installationId"].as_str().unwrap_or(""));
-        let (status, response) = send_signed(
-            secret,
-            token,
-            "POST",
-            REGISTER_PATH,
-            "",
-            Some(&body),
-            &idempotency,
-            timestamp,
-            &nonce,
-        )?;
-        if !(200..300).contains(&status) {
-            if status == 409 {
-                return Err(Error::http(409, "该账号已在官方桌面端绑定另一台设备（409），推理面不可用；模型目录、额度与签到仍可正常使用。")
-                    .with_code("device_binding_conflict"));
-            }
-            return Err(http_error(status, &response));
-        }
-        device["registeredAt"] = json!(sdk::now());
-        device["inferenceToken"] = json!("");
-        device["inferenceExp"] = json!(0);
-        secret["device"] = device.clone();
-        dirty = true;
+    secret["device"] = device;
+    if secret["device"]["registeredAt"].as_i64().unwrap_or(0) == 0 {
+        register_current_device(secret, token)?;
     }
-
-    if force_inference || !inference_ready(&device) {
-        let body = json!({ "inference_public_key": device["inferencePk"] });
-        let (status, response) = signed(secret, token, "POST", SUMMARY_PATH, Some(&body), "")?;
-        if !(200..300).contains(&status) {
-            return Err(http_error(status, &response));
-        }
-        let minted = pick_str(&response, &["desktop_inference_token", "inference_token"]);
-        if minted.is_empty() {
-            return Err(Error::http(502, "活动汇总没有返回 desktop_inference_token"));
-        }
-        device["inferenceToken"] = json!(minted);
-        device["inferenceExp"] = json!(jwt_exp_ms(&minted));
-        secret["device"] = device.clone();
-        dirty = true;
-    }
-
-    if dirty {
-        let _ = sdk::host(
-            "account.update",
-            json!({ "expect": original, "secret": secret.clone(), "public": view(secret) }),
-        );
+    if force_inference || !inference_ready(&secret["device"]) {
+        mint_inference(secret, token)?;
     }
     Ok(secret["device"]["inferenceToken"]
         .as_str()
         .unwrap_or("")
         .to_string())
+}
+
+fn register_current_device(secret: &mut Value, token: &str) -> Result<()> {
+    let device = secret["device"].clone();
+    let timestamp = sdk::now();
+    let nonce = random_b64url(24)?;
+    let body = register_body(&device, timestamp, &nonce)?;
+    let idempotency = format!(
+        "register:{}:{}-{}",
+        device["installationId"].as_str().unwrap_or(""),
+        device["platform"].as_str().unwrap_or("win32"),
+        device["arch"].as_str().unwrap_or("x64")
+    );
+    let (status, response) = send_signed(
+        secret,
+        token,
+        "POST",
+        REGISTER_PATH,
+        "",
+        Some(&body),
+        &idempotency,
+        timestamp,
+        &nonce,
+    )?;
+    if !(200..300).contains(&status) {
+        if status == 409 {
+            return Err(Error::http(409, "该账号已在官方桌面端绑定另一台设备（409），推理面不可用；模型目录、额度与签到仍可正常使用。")
+                .with_code("device_binding_conflict"));
+        }
+        return Err(http_error(status, &response));
+    }
+    let mut device = secret["device"].clone();
+    device["registeredAt"] = json!(sdk::now());
+    device["inferenceToken"] = json!("");
+    device["inferenceExp"] = json!(0);
+    secret["device"] = device;
+    Ok(())
+}
+
+fn mint_inference(secret: &mut Value, token: &str) -> Result<()> {
+    let device = secret["device"].clone();
+    let body = json!({ "inference_public_key": device["inferencePk"] });
+    let (status, response) = signed(secret, token, "POST", SUMMARY_PATH, Some(&body), "")?;
+    if !(200..300).contains(&status) {
+        return Err(http_error(status, &response));
+    }
+    let minted = pick_str(&response, &["desktop_inference_token", "inference_token"]);
+    if minted.is_empty() {
+        return Err(Error::http(502, "活动汇总没有返回 desktop_inference_token"));
+    }
+    let mut device = secret["device"].clone();
+    device["inferenceToken"] = json!(minted);
+    device["inferenceExp"] = json!(jwt_exp_ms(&minted));
+    secret["device"] = device;
+    Ok(())
+}
+
+/// 已有账号切换客户端画像：保留同一套设备密钥 / installationId / observationInstallationId，
+/// 更新平台画像后清空旧推理票，用同一设备重新注册并换票；任一步失败都不写入新快照。
+pub fn switch_profile(raw_profile: &str) -> Result<Value> {
+    let target = crate::profile::parse(raw_profile)?;
+    let _ = crate::account::ensure(false)?;
+    let _lock = sdk::AccountLock::acquire()?;
+    let record = sdk::account()?;
+    let original = record["secret"].clone();
+    if !original["device"].is_object() {
+        return Err(Error::http(400, "账号缺少设备档案，请重新登录后再切换"));
+    }
+    let current_profile = crate::profile::current(&original["device"]);
+    let same_platform = original["device"]["platform"].as_str() == Some(target.platform)
+        && original["device"]["arch"].as_str() == Some(target.arch);
+    if current_profile == target.id && same_platform && original["device"]["registeredAt"].as_i64().unwrap_or(0) > 0 {
+        let missing_marker = original["device"]["clientProfile"]
+            .as_str()
+            .filter(|text| !text.trim().is_empty())
+            .is_none();
+        let mut current = original.clone();
+        if missing_marker {
+            current["device"]["clientProfile"] = json!(target.id);
+            let updated = sdk::host(
+                "account.update",
+                json!({ "expect": original, "secret": current.clone(), "public": view(&current) }),
+            )?;
+            if updated["updated"] != true {
+                return Err(Error::http(409, "账号在切换画像期间已变化，请重试").with_code("account_changed"));
+            }
+        }
+        return Ok(switch_result(target, &current["device"], false));
+    }
+
+    let token = original["accessToken"]
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| Error::http(401, "账号缺少可用 access_token，请重试").with_code("token_expired"))?
+        .to_string();
+    let mut candidate = original.clone();
+    let mut device = candidate["device"].clone();
+    device::switch_device_profile(&mut device, target.id)?;
+    candidate["device"] = device;
+    ensure_active(&mut candidate, &token, true).map_err(|error| {
+        if error.status == Some(409) {
+            Error::http(409, format!("切换画像失败，已保留原账号设备快照：{}", error.message))
+                .with_code("profile_switch_rejected")
+        } else {
+            error
+        }
+    })?;
+    let updated = sdk::host(
+        "account.update",
+        json!({ "expect": original, "secret": candidate.clone(), "public": view(&candidate) }),
+    )?;
+    if updated["updated"] != true {
+        return Err(Error::http(409, "账号在切换画像期间已变化，请重试").with_code("account_changed"));
+    }
+    Ok(switch_result(target, &candidate["device"], true))
+}
+
+fn switch_result(profile: &crate::profile::Profile, device: &Value, changed: bool) -> Value {
+    let inference = device["inferenceToken"].as_str().unwrap_or("");
+    json!({
+        "ok": true,
+        "changed": changed,
+        "clientProfile": profile.id,
+        "platform": device["platform"],
+        "arch": device["arch"],
+        "osRelease": device["osRelease"],
+        "installationId": device["installationId"],
+        "observationInstallationId": device["observationInstallationId"],
+        "inferenceReady": !inference.is_empty()
+    })
 }
 
 /// 403 后强制换一枚推理令牌：调用方只有不可变快照，这里自己做一份可变副本。

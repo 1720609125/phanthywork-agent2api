@@ -1,6 +1,6 @@
 //! 桌面端伴随上报：task_quality 事件流、usage/requests 结算与 feedback 拉取。
 //!
-//! 所有字段按 PhanthyWork 2.56.1 抓包对齐；对话前强制预检 task_quality，
+//! 所有字段按 PhanthyWork 2.56.2 抓包对齐；对话前强制预检 task_quality，
 //! 预检 POST 不成功就直接中止对话，避免产生“有对话、无伴随上报”的风险画像缺口。
 //! 关键约束：task_quality 里的 requestId / sessionId / model 必须来自真实的
 //! `/v1/messages` 响应与当前会话，不能伪造。
