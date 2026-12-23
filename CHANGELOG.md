@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.8
+
+- 修复 Issue #1：体验版钱包 `availablePoints=0` 但套餐仍有 3000 积分时被宿主默认余额守卫误跳过。`available` / `totalLeft` 在钱包为 0 时回退到 `availableBySource`（无则 `sourceSummaries - reservedPoints`）汇总；钱包有可用积分时优先保留钱包值，继续扣减 `reservedPoints`。
+- `quotaSources` 新增 `subscription`（套餐积分池）来源；余额来源 `account` 与套餐来源都带 `remainingPercent`。
+- 账户行改为积分胶囊：`windows[]` 只保留 1 条标量余额窗口（`key: "points"`，无 `window` / `remainingPercent` / `resetsAt` / `group`）；开启 `credit_detail` / `credit_expiry`，逐份积分包与 `expireAt` 交给 `credits[]` 弹出「积分明细」。
+- 按 `wallet.campaignPools` 逐份展开每日登录奖励，各自显示独立到期时间；无该字段时回退到 `sourceSummaries.campaign`。
+- 移除并不存在的 5 小时 / 每月限额：不再请求 `/api/oauth/usage`，不生成 `window:*` 限制器来源，只保留积分余额与套餐积分池限制器。
+- mock / E2E 新增体验版回退、真实钱包 `reservedPoints` 扣减、积分胶囊结构、积分包到期时间、每日登录逐份到期断言，全部通过。
+
 ## 0.1.7
 
 - 转发前新增注入提示词清洗：移除 `system` / `developer` 消息中的模型、厂商与第三方 Agent 身份声明，以及 `user` 角色宿主注入上下文块（`<system-reminder>` / AGENTS.md、`<environment_context>`、`<user_instructions>`、`<environment_details>`、`Instructions from:` 等）中的身份提醒。

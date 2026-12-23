@@ -5,6 +5,8 @@ import crypto from "node:crypto";
 
 const port = Number(process.argv[2] || 8899);
 const ACCOUNT_ID = process.argv[3] || "acct-1";
+const TRIAL = process.argv[4] === "trial";
+const RESERVED = process.argv[4] === "reserved";
 const CODEO_UA = "phanthy-codeo/0.2.21";
 const LEGACY_CLAUDE_HEADERS = [
   "anthropic-beta",
@@ -243,6 +245,83 @@ const server = http.createServer(async (req, res) => {
       });
     }
     if (path === "/api/work/rewards") {
+      if (TRIAL) {
+        return json(res, 200, {
+          wallet: {
+            availablePoints: 0,
+            totalPoints: 0,
+            reservedPoints: 0,
+            expiringWithin30Days: 3000,
+            nextExpiry: "2027-01-13T16:41:41.974Z",
+            sourceSummaries: {
+              subscription: {
+                remainingPoints: 3000,
+                usedPoints: 0,
+                totalPoints: 3000,
+                expiresAt: "2027-01-13T16:41:41.974Z",
+              },
+            },
+          },
+        });
+      }
+      if (RESERVED) {
+        return json(res, 200, {
+          wallet: {
+            availablePoints: 4354,
+            reservedPoints: 9,
+            balancePoints: 4363,
+            accountBalancePoints: 4363,
+            totalPoints: 4500,
+            status: "active",
+            expiringWithin30Days: 4354,
+            nextExpiry: "2027-01-13T16:41:41.974Z",
+            availableBySource: {
+              subscription: 2854,
+              campaign: 1500,
+              referral: 0,
+              compensation: 0,
+              refund: 0,
+              adjustment: 0,
+              carryover: 0,
+              migration: 0,
+              purchase: 0,
+            },
+            remainingBySource: {
+              subscription: 2863,
+              campaign: 1500,
+              referral: 0,
+              compensation: 0,
+              refund: 0,
+              adjustment: 0,
+              carryover: 0,
+              migration: 0,
+              purchase: 0,
+            },
+            sourceSummaries: {
+              subscription: {
+                remainingPoints: 2863,
+                usedPoints: 137,
+                totalPoints: 3000,
+                expiresAt: "2027-01-13T16:41:41.974Z",
+              },
+              campaign: {
+                remainingPoints: 1500,
+                usedPoints: 0,
+                totalPoints: 1500,
+                expiresAt: "2027-01-13T16:42:34.877Z",
+                latestExpiresAt: "2027-01-17T16:20:01.271Z",
+              },
+            },
+            campaignPools: [
+              { name: "每日登录", remainingPoints: 300, usedPoints: 0, totalPoints: 300, expiresAt: "2027-01-13T16:42:34.877Z" },
+              { name: "每日登录", remainingPoints: 300, usedPoints: 0, totalPoints: 300, expiresAt: "2027-01-15T07:46:56.677Z" },
+              { name: "每日登录", remainingPoints: 300, usedPoints: 0, totalPoints: 300, expiresAt: "2027-01-15T16:06:28.857Z" },
+              { name: "每日登录", remainingPoints: 300, usedPoints: 0, totalPoints: 300, expiresAt: "2027-01-16T16:01:34.215Z" },
+              { name: "每日登录", remainingPoints: 300, usedPoints: 0, totalPoints: 300, expiresAt: "2027-01-17T16:20:01.271Z" },
+            ],
+          },
+        });
+      }
       return json(res, 200, {
         wallet: {
           availablePoints: 3281,
@@ -267,24 +346,8 @@ const server = http.createServer(async (req, res) => {
         },
       });
     }
-    if (path === "/api/oauth/usage") {
-      return json(res, 200, {
-        windows: [
-          { name: "5 小时窗口", utilization: 12, resets_at: "2026-12-14T18:00:00Z" },
-          {
-            name: "每月窗口",
-            utilization: 1,
-            remaining_percentage: 99,
-            used_credits: 19,
-            remaining_credits: 2981,
-            total_credits: 3000,
-            resets_at: "2027-01-13T16:41:41.974Z",
-          },
-        ],
-      });
-    }
     if (path === "/api/oauth/usage/summary") {
-      return json(res, 200, { plan: { name: "Pro", expires_at: "2027-01-13T16:41:41.974Z" } });
+      return json(res, 200, { plan: { name: TRIAL ? "体验版" : "Pro", expires_at: "2027-01-13T16:41:41.974Z" } });
     }
     if (path === "/api/oauth/usage/requests") {
       if (req.method !== "POST" || ua !== "Bun/1.3.14" || req.headers.accept !== "*/*") {

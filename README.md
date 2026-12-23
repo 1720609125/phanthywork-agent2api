@@ -2,12 +2,12 @@
 
 把 `code.phanthy.com` 接进 [Agent2API](https://github.com/aimod-cc/Agent2API)。Rust → `wasm32-unknown-unknown`，单文件约 510 KB，纯 HTTP，不需要本机回环或 sidecar 进程。
 
-当前版本：**0.1.7**（`pack.json` / `Cargo.toml` 同步）。
+当前版本：**0.1.8**（`pack.json` / `Cargo.toml` 同步）。
 
 ## 安装
 
-1. 导入 `agent2api-wasm-phanthy-0.1.7-wasm32-unknown-unknown.zip`（Releases 发布后为同名资产），在 Agent2API「插件」里导入；
-2. 或本地构建后导入 `dist/agent2api-wasm-phanthy-0.1.7-wasm32-unknown-unknown.zip`。
+1. 导入 `agent2api-wasm-phanthy-0.1.8-wasm32-unknown-unknown.zip`（Releases 发布后为同名资产），在 Agent2API「插件」里导入；
+2. 或本地构建后导入 `dist/agent2api-wasm-phanthy-0.1.8-wasm32-unknown-unknown.zip`。
 
 包内结构：`pack.json`、`wasm.json`、`phanthy.wasm`、`assets/logo.png`、`README.md`、`LICENSE`。
 
@@ -30,19 +30,18 @@ https://gitee.com/agentmax/agent2api-plugin-source/raw/master/catalog.json
 | 对话 | 纯 PhanthyWork 2.56.1 桌面端 + 新版内核 `phanthy-codeo 0.2.21`：`POST /v1/messages`，AI SDK Anthropic 请求头/请求体 + `desktop-inference-v2` 证明；401 刷新一次；同一会话复用 `x-phanthy-session` / `x-claude-code-session-id`（`ses_` + 26 base62，24h TTL），新会话换新 |
 | 伴随上报 | 对话前预检 `task_quality`（空 events 心跳，HTTP 2xx + `schemaVersion:1` + `acknowledged` 才放行）；对话结束后 best-effort 上报：`/api/oauth/usage/requests`（真实响应头 `request-id`）、`/api/phanthy_code/task_quality`（`submitted` / `request_observed`（真实 requestId 与模型）/ `execution_completed`）、`/api/phanthy_code/response_feedback` |
 | 模型目录 | `GET /api/phanthy_code/models`，`phanthy/` 前缀原样保留；刷新时声明 `refresh_uses_account: true`，由宿主授予维护账号上下文 |
-| 额度 | 钱包积分 + 套餐/奖励拆分 + 用量窗口，输出宿主认识的 `available` / `totalLeft` / `planLeft` / `bonusLeft`、`windows[]`、`credits[]`、`quotaSources[]` |
-| 限制器 | `quotaSources` 提供账号余额与各时间窗（`5h` 滚动、`daily`、`weekly`、`monthly`）读数，宿主可直接配条件 |
+| 额度 | 只读钱包积分：按 `availablePoints - reservedPoints` 计算可用余额（体验版钱包为 0 时回退到 `sourceSummaries` / `availableBySource` 套餐积分），输出宿主认识的 `available` / `totalLeft` / `planLeft` / `bonusLeft`、单条积分胶囊 `windows[]`、逐份积分明细 `credits[]`（含 `expireAt`）和 `quotaSources[]` |
+| 限制器 | `quotaSources` 只提供 `account`（总积分余额）与 `subscription`（套餐积分池）两个来源；Phanthy 没有 5 小时 / 每月时间窗口限额，不生成 `window:*` 来源 |
 | 每日签到 | 先查账单判断今天是否已领 → `daily:<installationId>:<server_date>` 幂等领取 → 用前后账单差核对积分；`409` 视为已完成 |
 | 续期 | `refresh_token` 单飞 + 锁，提前 60s；不轮换时沿用旧值 |
 
-### 额度卡片怎么分
+### 积分胶囊与积分明细
 
-- **2 条额度条**：`积分余额`（`3281 / 3300`）和 `体验版套餐`（`2981 / 3000`，已用 19，按月重置）。
-- **2 张积分包**：体验版套餐、每日登录奖励（`300 / 300`，按到期时间显示）。
-- `five_hour` / `seven_day` / `current_plan` 指向同一订阅池时按读数去重，只保留一条套餐条；如果上游真的给出独立 5 小时额度，才保留第三条。
-- 每日登录奖励是到期积分包，不塞进 `windows[]`，避免把“到期”显示成“重置”；它只在 `credits[]` 里出现。
-
-数值全部来自 `/api/work/rewards` 的 `wallet` 与 `sourceSummaries`，插件只做字段映射和去重，没有写死余额。
+- **账户行积分胶囊**：`windows[]` 只保留 1 条单一标量余额窗口（`key: "points"`，含 `remaining` / `limit` / `total` / `display`，不带 `window` / `remainingPercent` / `resetsAt` / `group`），宿主显示为紧凑胶囊，例如 `4354 / 4500 积分`。
+- **积分明细弹层**：`credits[]` 驱动原生的「积分明细」，每份积分包带剩余额度条、已用/总量和 `expireAt`（已开启 `credit_detail` / `credit_expiry`）。
+- **逐份到期时间**：套餐按 `sourceSummaries.subscription` 展示；每日登录奖励按 `wallet.campaignPools` 逐份展开，各自显示独立到期时间，不再合并成一个最早到期日；老响应无 `campaignPools` 时回退到 `sourceSummaries.campaign`。
+- **余额口径**：钱包 `availablePoints > 0` 时直接使用并保留 `reservedPoints` 扣减；只有钱包为 0 / 缺失（如体验版 `availablePoints=0`、套餐 `3000/3000`）才回退到 `sourceSummaries` / `availableBySource` 汇总，避免宿主默认余额守卫误跳过账号。
+- **无时间窗口限额**：Phanthy 没有 5 小时 / 每月限额，不请求 `/api/oauth/usage`，`quotaSources` 只保留 `account` 与 `subscription`。
 
 ## 客户端画像（纯桌面化）
 
@@ -99,8 +98,8 @@ https://code.phanthy.com/oauth/code/success?code=...&state=login_...
 ```powershell
 cargo build --target wasm32-unknown-unknown --release
 pwsh -File build.ps1 -Package
-# dist/agent2api-wasm-phanthy-0.1.5.zip
-# dist/agent2api-wasm-phanthy-0.1.5-wasm32-unknown-unknown.zip（社区收录命名）
+# dist/agent2api-wasm-phanthy-0.1.8.zip
+# dist/agent2api-wasm-phanthy-0.1.8-wasm32-unknown-unknown.zip（社区收录命名）
 # dist/...zip.sha256
 ```
 

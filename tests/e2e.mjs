@@ -183,6 +183,8 @@ console.log("== provider.info");
 {
   const reply = host.call("provider.info");
   check("目录刷新声明使用账号上下文", reply.result?.capabilities?.refresh_uses_account === true, JSON.stringify(reply.result?.capabilities));
+  const features = reply.result?.account_features || {};
+  check("账号行声明积分明细与到期", features.credit_detail === true && features.credit_expiry === true, JSON.stringify(features));
 }
 
 console.log("== models.refresh");
@@ -213,22 +215,90 @@ console.log("== usage.query");
   check("余额 3281（available）", usage.available === 3281, String(usage.available));
   check("套餐/奖励拆分 2981 + 300", usage.planLeft === 2981 && usage.bonusLeft === 300, JSON.stringify({ planLeft: usage.planLeft, bonusLeft: usage.bonusLeft }));
   check("单位是积分", usage.unit === "积分", String(usage.unit));
-  const balance = (usage.windows || []).find((row) => row.key === "balance");
-  check("余额窗口", balance?.remaining === 3281 && balance?.limit === 3300, JSON.stringify(balance));
-  const plan = (usage.windows || []).find((row) => row.window === "5h");
-  check("窗口映射 utilized=12 → 88%", plan?.remainingPercent === 88, JSON.stringify(plan));
-  const monthly = (usage.windows || []).find((row) => row.window === "monthly");
-  check("utilization=1 且 remaining=2981/3000 → 99%", monthly?.remainingPercent === 99, JSON.stringify(monthly));
+  const balance = (usage.windows || [])[0];
+  const windows = usage.windows || [];
+  check("积分胶囊：只有一条标量余额窗口", windows.length === 1 && balance?.key === "points" && balance?.remaining === 3281 && balance?.limit === 3300 && balance?.total === 3300 && balance?.display === "3281 / 3300 积分", JSON.stringify(windows));
+  check("积分胶囊：不带周期/进度条字段", !("group" in balance) && !("window" in balance) && !("remainingPercent" in balance) && !("resetsAt" in balance), JSON.stringify(balance));
+  check("没有 5 小时 / 每月额度窗口", !(usage.quotaSources || []).some((row) => String(row.id).startsWith("window:")) && usage.windows.length === 1, JSON.stringify(usage.quotaSources));
   const credits = usage.credits || [];
   const subscription = credits.find((row) => row.name === "Pro");
   const campaign = credits.find((row) => row.name === "每日登录奖励");
   check("体验版套餐卡片", subscription?.remain === 2981 && subscription?.total === 3000 && subscription?.used === 19 && subscription?.rolling === true, JSON.stringify(subscription));
   check("每日登录奖励卡片", campaign?.remain === 300 && campaign?.total === 300 && campaign?.used === 0, JSON.stringify(campaign));
+  check("积分明细每份带到期时间", credits.length > 0 && credits.every((row) => typeof row.expireAt === "number" && row.expireAt > 0), JSON.stringify(credits));
   check("套餐卡片带重置时间", typeof usage.subscription?.resetDate === "string" && usage.subscription.resetDate.includes("2027-01-14"), JSON.stringify(usage.subscription));
   check("限制器来源含 account", (usage.quotaSources || []).some((row) => row.id === "account"), JSON.stringify(usage.quotaSources));
   const account = (usage.quotaSources || []).find((row) => row.id === "account");
   check("账户来源带 remainingPercent", Math.abs((account?.remainingPercent ?? 0) - 3281 / 3300 * 100) < 1e-9, JSON.stringify(account));
-  check("限制器来源含窗口", (usage.quotaSources || []).some((row) => String(row.id).startsWith("window:")), JSON.stringify(usage.quotaSources));
+  const subscriptionSource = (usage.quotaSources || []).find((row) => row.id === "subscription");
+  check("限制器来源含套餐积分", subscriptionSource?.remaining === 2981 && subscriptionSource?.total === 3000, JSON.stringify(subscriptionSource));
+}
+
+console.log("== usage.query 体验版（钱包 0，套餐 3000）");
+{
+  const trialPort = await new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.once("error", reject);
+    probe.listen(0, "127.0.0.1", () => { const port = probe.address().port; probe.close(() => resolve(port)); });
+  });
+  const trialBase = `http://127.0.0.1:${trialPort}`;
+  const trialMock = spawn(process.execPath, ["tests/mock-server.mjs", String(trialPort), "acct-trial", "trial"], { stdio: ["ignore", "pipe", "inherit"] });
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("trial mock 启动超时")), 5000);
+    trialMock.stdout.on("data", (chunk) => { if (String(chunk).includes("mock upstream")) { clearTimeout(timer); resolve(); } });
+    trialMock.once("exit", (code) => { clearTimeout(timer); reject(new Error(`trial mock 异常退出: ${code}`)); });
+  });
+  const trialHost = new Host({
+    secret: { accessToken: "at_test_trial", refreshToken: "rt_test_trial", expiresAt: 0, baseUrl: trialBase, accountId: "acct-trial", device: {} },
+    public: {},
+  });
+  const trial = trialHost.call("usage.query");
+  const u = trial.result || {};
+  check("体验版 available 合并套餐积分 3000", u.available === 3000 && u.totalLeft === 3000, JSON.stringify({ available: u.available, totalLeft: u.totalLeft, planLeft: u.planLeft }));
+  check("体验版 availableView 显示 3000 积分", u.availableView === "3000 积分", String(u.availableView));
+  check("体验版积分胶囊 3000 / 3000", (u.windows || []).length === 1 && u.windows[0]?.key === "points" && u.windows[0]?.remaining === 3000 && u.windows[0]?.limit === 3000 && !("remainingPercent" in u.windows[0]) && !("resetsAt" in u.windows[0]), JSON.stringify(u.windows));
+  const trialSub = (u.quotaSources || []).find((row) => row.id === "subscription");
+  check("体验版 quotaSources 含套餐积分来源", trialSub?.remaining === 3000 && trialSub?.total === 3000 && trialSub?.remainingPercent === 100, JSON.stringify(u.quotaSources));
+  check("体验版套餐卡片保留 3000 / 3000", (u.credits || []).some((row) => row.name === "体验版" && row.remain === 3000 && row.total === 3000), JSON.stringify(u.credits));
+  check("体验版查询无错误", !u.error, JSON.stringify(u.error));
+  trialMock.kill();
+}
+
+console.log("== usage.query 真实钱包结构（reservedPoints 9，availableBySource）");
+{
+  const reservedPort = await new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.once("error", reject);
+    probe.listen(0, "127.0.0.1", () => { const port = probe.address().port; probe.close(() => resolve(port)); });
+  });
+  const reservedBase = `http://127.0.0.1:${reservedPort}`;
+  const reservedMock = spawn(process.execPath, ["tests/mock-server.mjs", String(reservedPort), "acct-reserved", "reserved"], { stdio: ["ignore", "pipe", "inherit"] });
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("reserved mock 启动超时")), 5000);
+    reservedMock.stdout.on("data", (chunk) => { if (String(chunk).includes("mock upstream")) { clearTimeout(timer); resolve(); } });
+    reservedMock.once("exit", (code) => { clearTimeout(timer); reject(new Error(`reserved mock 异常退出: ${code}`)); });
+  });
+  const reservedHost = new Host({
+    secret: { accessToken: "at_test_reserved", refreshToken: "rt_test_reserved", expiresAt: 0, baseUrl: reservedBase, accountId: "acct-reserved", device: {} },
+    public: {},
+  });
+  const reply = reservedHost.call("usage.query");
+  const u = reply.result || {};
+  check("保留 reservedPoints 扣减：available=4354 而非 4363", u.available === 4354 && u.totalLeft === 4354, JSON.stringify({ available: u.available, totalLeft: u.totalLeft }));
+  check("真实钱包 availableView 显示 4354 积分", u.availableView === "4354 积分", String(u.availableView));
+  check("真实钱包积分胶囊 4354 / 4500", (u.windows || []).length === 1 && u.windows[0]?.key === "points" && u.windows[0]?.remaining === 4354 && u.windows[0]?.limit === 4500 && u.windows[0]?.display === "4354 / 4500 积分", JSON.stringify(u.windows));
+  const account = (u.quotaSources || []).find((row) => row.id === "account");
+  check("account 限制器来源 4354 / 4500", account?.remaining === 4354 && account?.total === 4500, JSON.stringify(account));
+  const sub = (u.quotaSources || []).find((row) => row.id === "subscription");
+  check("subscription 限制器来源 2863 / 3000", sub?.remaining === 2863 && sub?.total === 3000, JSON.stringify(sub));
+  const reservedCredits = u.credits || [];
+  const proPack = reservedCredits.find((row) => row.name === "Pro");
+  check("套餐积分包带到期时间", proPack?.remain === 2863 && proPack?.total === 3000 && typeof proPack?.expireAt === "number" && proPack.expireAt > 0, JSON.stringify(proPack));
+  const dailyPacks = reservedCredits.filter((row) => row.name === "每日登录");
+  const dailyExpiries = new Set(dailyPacks.map((row) => row.expireAt));
+  check("每日登录按积分包展开 5 份且各带不同到期时间", dailyPacks.length === 5 && dailyPacks.every((row) => row.remain === 300 && row.total === 300 && typeof row.expireAt === "number") && dailyExpiries.size === 5, JSON.stringify(dailyPacks));
+  check("真实钱包无错误", !u.error, JSON.stringify(u.error));
+  reservedMock.kill();
 }
 
 console.log("== auth.methods");
@@ -413,7 +483,7 @@ console.log("== mock 侧校验");
     "/oauth/token",
     "/api/oauth/profile",
     "/api/phanthy_code/models",
-    "/api/oauth/usage",
+    "/api/oauth/usage/summary",
     "/api/work/rewards",
   ].every(hasBun), JSON.stringify(state.requests.filter((item) => item.ua !== "Bun/1.3.14" && item.path !== "/v1/messages")));
   check("伴随接口统一 Bun/1.3.14", [

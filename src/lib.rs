@@ -45,7 +45,7 @@ fn metadata() -> Value {
             "placeholder": "refresh_token，或整个 credentials.json 内容",
             "extra_fields": []
         }],
-        "account_features": { "identifier": ["id"], "long_lived": true, "usage": true },
+        "account_features": { "identifier": ["id"], "long_lived": true, "usage": true, "credit_detail": true, "credit_expiry": true },
         "checkin": {
             "daily": true,
             "modes": ["checkin"],

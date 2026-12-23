@@ -1,7 +1,8 @@
-//! 额度：钱包积分、套餐与用量窗口 → Agent2API 能直接显示的归一化读数。
+//! 额度：钱包积分与套餐 → Agent2API 能直接显示的归一化读数。
 //!
-//! 关键点：宿主不认识 `balance` 这种自定义字段，账单要挂在 `available` / `totalLeft` 上，
-//! 窗口要带 `key`/`window`/`remainingPercent`，限制器只读 `quotaSources`。
+//! 关键点：宿主不认识 `balance` 这种自定义字段，账单要挂在 `available` / `totalLeft` 上；
+//! 顶层 `windows` 只放一条标量余额窗口让账户行渲染成胶囊，逐份积分包与到期时间放 `credits[]`，
+//! 限制器只读 `quotaSources`。Phanthy 没有 5 小时 / 每月限额窗口。
 
 use agent2api_wasm_sdk::{self as sdk, json, Result, Value};
 
@@ -34,26 +35,6 @@ fn take(result: Fetched, errors: &mut Vec<String>) -> Value {
             Value::Null
         }
     }
-}
-
-/// 把 `YYYY-MM-DDTHH:MM:SSZ` 之类的重置时间统一成毫秒。
-fn resets(node: &Value) -> Option<i64> {
-    pick_ms(
-        node,
-        &[
-            "resets_at",
-            "resetsAt",
-            "reset_at",
-            "resetAt",
-            "next_reset",
-            "nextReset",
-            "period_end",
-            "periodEnd",
-            "expires_at",
-            "expiresAt",
-            "until",
-        ],
-    )
 }
 
 fn percent_of(remaining: Option<f64>, total: Option<f64>) -> Option<f64> {
@@ -106,138 +87,98 @@ fn source_pack(purse: &Value, key: &str, label: &str, plan: &str) -> Option<Valu
     Some(pack)
 }
 
-/// 同一份订阅池会被上游同时挂在 5h / weekly / monthly 上；数值、上限、重置时间都相同就只留一条。
-fn same_window(a: &Value, b: &Value) -> bool {
-    ["remaining", "limit", "resetsAt", "remainingPercent", "unit"]
-        .iter()
-        .all(|key| a[*key] == b[*key])
-}
-
-/// 5h / daily / weekly / monthly / total → 限制器认识的窗口描述。
-fn window_spec(kind: &str) -> Value {
-    match kind {
-        "5h" => json!({ "reset": "rolling", "seconds": 18_000 }),
-        "daily" => json!({ "reset": "daily" }),
-        "weekly" => json!({ "reset": "weekly" }),
-        "monthly" => json!({ "reset": "monthly" }),
-        "total" => json!({ "reset": "total" }),
-        _ => Value::Null,
-    }
-}
-
-fn kind_of(node: &Value, fallback: &str, label: &str) -> String {
-    let text = pick_str(node, &["window", "window_kind", "windowKind", "period", "cycle"]);
-    let mut text = if text.is_empty() {
-        fallback.to_string()
-    } else {
-        text.to_ascii_lowercase()
+/// 钱包 `campaignPools` 把每日登录奖励拆成多份独立积分包，每份带自己的到期时间。
+/// 有逐份列表时优先展开，避免把 5 份不同到期日的奖励合并成一条只显示最早到期日。
+fn campaign_pool_packs(purse: &Value) -> Vec<Value> {
+    let Some(pools) = purse["campaignPools"].as_array() else {
+        return Vec::new();
     };
-    // 上游只给中文名时，用标题补出窗口类型。
-    if text == fallback.to_ascii_lowercase() {
-        let lower = label.to_ascii_lowercase();
-        if lower.contains("5 小时") || lower.contains("5小时") || lower.contains("5h") {
-            text = "5h".to_string();
-        } else if lower.contains("每日") || lower.contains("当日") || lower.contains("daily") {
-            text = "daily".to_string();
-        } else if lower.contains("每周") || lower.contains("7 天") || lower.contains("7天") || lower.contains("week") {
-            text = "weekly".to_string();
-        } else if lower.contains("每月") || lower.contains("month") {
-            text = "monthly".to_string();
+    let mut packs = Vec::new();
+    for pool in pools {
+        let remain = pick_num(pool, &["remainingPoints", "remaining", "remain"]);
+        let total = pick_num(pool, &["totalPoints", "total"]);
+        let used = pick_num(pool, &["usedPoints", "used"]);
+        if remain.unwrap_or(0.0) <= 0.0 && total.unwrap_or(0.0) <= 0.0 && used.unwrap_or(0.0) <= 0.0 {
+            continue;
+        }
+        let expiry = pick_ms(pool, &["expiresAt", "expireAt", "expires_at"]);
+        let mut name = pick_str(pool, &["name", "title"]);
+        if name.is_empty() {
+            name = "每日登录积分".to_string();
+        }
+        packs.push(json!({
+            "name": name,
+            "remain": remain,
+            "total": total,
+            "used": used,
+            "unit": "积分",
+            "remainingPercent": percent_of(remain, total),
+            "expireAt": expiry,
+        }));
+    }
+    packs
+}
+
+/// 汇总 `sourceSummaries` 中各积分来源（套餐、活动奖励、补偿等）的剩余与总量。
+/// 体验版账号的钱包 `availablePoints` 可能为 0，但套餐积分仍在 `sourceSummaries.subscription` 里。
+fn source_summary_totals(purse: &Value) -> (Option<f64>, Option<f64>) {
+    let Some(summaries) = purse["sourceSummaries"].as_object() else {
+        return (None, None);
+    };
+    let mut remaining = 0.0;
+    let mut total = 0.0;
+    let mut has_remaining = false;
+    let mut has_total = false;
+    for node in summaries.values() {
+        if !node.is_object() {
+            continue;
+        }
+        if let Some(value) = pick_num(node, &["remainingPoints", "remaining", "remain"]) {
+            remaining += value.max(0.0);
+            has_remaining = true;
+        }
+        if let Some(value) = pick_num(node, &["totalPoints", "total"]) {
+            total += value.max(0.0);
+            has_total = true;
         }
     }
-    for (needle, kind) in [
-        ("5h", "5h"),
-        ("five", "5h"),
-        ("daily", "daily"),
-        ("day", "daily"),
-        ("weekly", "weekly"),
-        ("week", "weekly"),
-        ("seven", "weekly"),
-        ("monthly", "monthly"),
-        ("month", "monthly"),
-    ] {
-        if text.contains(needle) {
-            return kind.to_string();
+    (
+        has_remaining.then_some(remaining),
+        has_total.then_some(total),
+    )
+}
+
+/// 各来源真正可用的积分：优先 `availableBySource`（已扣除 `reservedPoints`），
+/// 没有该字段时再用 `sourceSummaries` 剩余减去 `reservedPoints` 兜底。
+fn source_available_total(purse: &Value) -> Option<f64> {
+    if let Some(map) = purse["availableBySource"].as_object() {
+        let mut sum = 0.0;
+        let mut has_value = false;
+        for value in map.values() {
+            if let Some(value) = value.as_f64() {
+                sum += value.max(0.0);
+                has_value = true;
+            }
+        }
+        if has_value && sum > 0.0 {
+            return Some(sum);
         }
     }
-    if text.is_empty() { "total".to_string() } else { text }
+    let (remaining, _) = source_summary_totals(purse);
+    let reserved = pick_num(purse, &["reservedPoints", "reserved_points", "reserved"]).unwrap_or(0.0);
+    remaining.map(|value| (value - reserved.max(0.0)).max(0.0))
 }
 
-fn cycle_label(kind: &str) -> &'static str {
-    match kind {
-        "5h" => "5 小时窗口",
-        "daily" => "当日窗口",
-        "weekly" => "每周窗口",
-        "monthly" => "每月窗口",
-        _ => "额度窗口",
+/// 钱包读数正常时以钱包为准（保留 `reservedPoints` 的扣减）；只在钱包为 0 / 缺失
+/// （如体验版钱包 availablePoints=0，但 `sourceSummaries.subscription` 仍有套餐积分）时，
+/// 回退到各来源汇总，避免宿主默认余额守卫把仍有套餐额度的账号误判为空号。
+fn combined_balance(wallet: Option<f64>, fallback: Option<f64>) -> Option<f64> {
+    match (wallet, fallback) {
+        (Some(wallet), _) if wallet > 0.0 => Some(wallet),
+        (_, Some(fallback)) if fallback > 0.0 => Some(fallback),
+        (Some(wallet), _) => Some(wallet),
+        (None, fallback) => fallback,
     }
-}
-
-fn window(key: &str, kind: &str, label: &str, unit: &str, remaining: Option<f64>, limit: Option<f64>, percent: Option<f64>, resets_at: Option<i64>, aside: bool) -> Value {
-    let mut row = json!({
-        "key": key,
-        "window": kind,
-        "label": if label.is_empty() { cycle_label(kind) } else { label },
-        "unit": unit,
-        "remaining": remaining,
-        "limit": limit,
-        "remainingPercent": percent,
-        "resetsAt": resets_at,
-    });
-    if aside {
-        row["aside"] = json!(true);
-    }
-    row
-}
-
-/// 百分比窗口：上游常给 `utilization`（已用百分比）或 remaining/total。
-fn percent_window(node: &Value, label: &str, fallback: &str, index: usize) -> Option<Value> {
-    let used = pick_num(node, &["used_credits", "usedCredits", "used", "consumed", "spent", "usage"]);
-    let limit = pick_num(node, &["total_credits", "totalCredits", "limit_credits", "limitCredits", "limit", "total", "quota", "allowance", "cap"]);
-    let remaining = pick_num(node, &["remaining_credits", "remainingCredits", "remaining", "left"]).or_else(|| match (limit, used) {
-        (Some(limit), Some(used)) => Some((limit - used).max(0.0)),
-        _ => None,
-    });
-    let utilization = pick_num(node, &["utilization", "used_percent", "usedPercent", "usage_percent", "percent"]);
-    let explicit_remaining = pick_num(node, &["remaining_percentage", "remainingPercent", "remaining_percent"]);
-    let percent = if let Some(value) = explicit_remaining {
-        // Phanthy 的 remaining_percentage 已经是 0..100 的剩余百分比，优先直接使用。
-        Some(value.clamp(0.0, 100.0))
-    } else if let Some(value) = percent_of(remaining, limit) {
-        // 有 remaining/total 时，以实际积分为准，避免 utilization 四舍五入造成 1% 被当成 100%。
-        Some(value)
-    } else if let Some(value) = utilization {
-        // Phanthy 的 utilization 是已用百分比（0..100），不是 0..1 比率。
-        Some((100.0 - value).clamp(0.0, 100.0))
-    } else {
-        None
-    };
-    if used.is_none() && limit.is_none() && remaining.is_none() && percent.is_none() {
-        return None;
-    }
-    let kind = kind_of(node, fallback, label);
-    let unit = {
-        let unit = pick_str(node, &["unit"]);
-        if !unit.is_empty() {
-            unit
-        } else if limit.is_some() {
-            "积分".to_string()
-        } else {
-            "%".to_string()
-        }
-    };
-    let row = window(
-        &format!("w{index}-{kind}"),
-        &kind,
-        label,
-        &unit,
-        remaining,
-        limit,
-        percent,
-        resets(node),
-        false,
-    );
-    Some(row)
 }
 
 pub fn query() -> Result<Value> {
@@ -248,13 +189,12 @@ pub fn query() -> Result<Value> {
 
     let mut errors = Vec::new();
     let wallet = take(fetch(&secret, &token, "/api/work/rewards", "?limit=5", "积分钱包"), &mut errors);
-    let usage = take(fetch(&secret, &token, "/api/oauth/usage", "", "额度窗口"), &mut errors);
     let summary = take(fetch(&secret, &token, "/api/oauth/usage/summary", "", "套餐信息"), &mut errors);
 
     // 钱包可能直接给字段，也可能包在 wallet 里。
     let purse = if wallet["wallet"].is_object() { wallet["wallet"].clone() } else { wallet.clone() };
-    let available = pick_num(&purse, &["availablePoints", "available_points", "available", "balancePoints", "balance"]);
-    let total = pick_num(&purse, &["totalPoints", "total_points", "total"]);
+    let wallet_available = pick_num(&purse, &["availablePoints", "available_points", "available", "balancePoints", "balance"]);
+    let wallet_total = pick_num(&purse, &["totalPoints", "total_points", "total"]);
     let reserved = pick_num(&purse, &["reservedPoints", "reserved_points", "reserved"]);
     let expiring = pick_num(&purse, &["expiringWithin30Days", "expiring_within_30_days", "expiring"]);
     let expiry = pick_ms(&purse, &["nextExpiry", "next_expiry", "expiresAt", "expires_at"]);
@@ -273,14 +213,15 @@ pub fn query() -> Result<Value> {
     let plan_left = pick_num(&purse["sourceSummaries"]["subscription"], &["remainingPoints", "remaining", "remain"]);
     let plan_total = pick_num(&purse["sourceSummaries"]["subscription"], &["totalPoints", "total"]);
     let bonus_left = pick_num(&purse["sourceSummaries"]["campaign"], &["remainingPoints", "remaining", "remain"]);
+    let (_, source_total) = source_summary_totals(&purse);
+    let source_available = source_available_total(&purse);
+    let available = combined_balance(wallet_available, source_available);
+    let total = combined_balance(wallet_total, source_total);
 
-    let mut windows: Vec<Value> = Vec::new();
     let mut sources: Vec<Value> = Vec::new();
 
-    // 1) 积分余额：宿主的主读数来自 available，这条窗口只负责展示与限制器余额来源。
+    // 1) 余额来源：宿主的主读数来自 available，这条作为余额限制器来源。
     if let Some(left) = available {
-        let ratio = percent_of(Some(left), total);
-        windows.push(window("balance", "total", "积分余额", "积分", Some(left), total, ratio, expiry, false));
         sources.push(json!({
             "id": "account",
             "label": "积分余额",
@@ -293,77 +234,50 @@ pub fn query() -> Result<Value> {
             "expiresAt": expiry.unwrap_or(0),
         }));
     }
-
-    // 2) 用量窗口：/api/oauth/usage 既可能给数组，也可能给若干具名区块。
-    let mut index = 0usize;
-    if let Some(items) = usage["windows"].as_array() {
-        for item in items {
-            let label = pick_str(item, &["label", "name", "title"]);
-            if let Some(row) = percent_window(item, &label, "monthly", index) {
-                windows.push(row);
-                index += 1;
-            }
-        }
-    }
-    for (node, label, fallback) in [
-        (&usage["current_plan"], "当前套餐", "monthly"),
-        (&usage["token_plan"], "Token 套餐", "monthly"),
-        (&usage["plan_credits"], "套餐积分", "monthly"),
-        (&usage["credits"], "积分", "total"),
-        (&usage["five_hour"], "5 小时窗口", "5h"),
-        (&usage["seven_day"], "每周窗口", "weekly"),
-        (&usage["daily"], "当日窗口", "daily"),
-        (&usage["monthly"], "每月窗口", "monthly"),
-        (&usage["environment_quotas"]["cloud_desktop"], "云桌面额度", "monthly"),
-        (&usage["environment_quotas"]["non_cloud"], "本地额度", "monthly"),
-    ] {
-        if node.is_object() {
-            let label = {
-                let own = pick_str(node, &["label", "name", "title"]);
-                if own.is_empty() {
-                    if label == "当前套餐" && !plan.is_empty() {
-                        plan.clone()
-                    } else {
-                        label.to_string()
-                    }
-                } else {
-                    own
-                }
-            };
-            if let Some(row) = percent_window(node, &label, fallback, index) {
-                windows.push(row);
-                index += 1;
-            }
-        }
-    }
-
-    // 上游会把同一份订阅池同时挂在 five_hour / seven_day / current_plan 上；
-    // 只保留读数完全相同的第一条，避免套餐卡片出现三份 2981 / 3000。
-    let mut deduped: Vec<Value> = Vec::new();
-    for row in windows.drain(..) {
-        if !deduped.iter().any(|prev| same_window(prev, &row)) {
-            deduped.push(row);
-        }
-    }
-    let windows = deduped;
-
-    // 3) 限制器来源：余额一条 + 每个百分比窗口一条。
-    for row in windows.iter() {
-        if row["key"].as_str() == Some("balance") {
-            continue;
-        }
-        if let Some(percent) = row["remainingPercent"].as_f64() {
-            let kind = row["window"].as_str().unwrap_or("total");
+    // 套餐积分单独作为来源，供宿主把余额守卫/限制器指向套餐池（体验版钱包为 0 时仍有 3000 套餐积分）。
+    if let Some(left) = plan_left {
+        if left > 0.0 || plan_total.unwrap_or(0.0) > 0.0 {
             sources.push(json!({
-                "id": format!("window:{}", row["key"].as_str().unwrap_or("w")),
-                "label": row["label"].clone(),
+                "id": "subscription",
+                "label": "套餐积分",
                 "provider": "phanthy",
-                "unit": "%",
-                "remainingPercent": percent,
-                "resetsAt": row["resetsAt"].as_i64().unwrap_or(0),
-                "window": window_spec(kind),
+                "unit": "积分",
+                "remaining": left,
+                "total": plan_total,
+                "remainingPercent": percent_of(Some(left), plan_total),
+                "used": plan_total.map(|total| (total - left).max(0.0)),
+                "resetsAt": until.unwrap_or(0),
+                "expiresAt": until.unwrap_or(0),
             }));
         }
+    }
+
+    // Phanthy 没有 5 小时 / 每月限额窗口，不再请求 /api/oauth/usage，也不生成 window:* 限制器来源。
+
+    // 2) 顶层只保留一条「单一标量余额窗口」：没有 group / window / remainingPercent /
+    // resetsAt，宿主会把账户行渲染成紧凑数值胶囊（可用 x 积分），点开原生「积分明细」
+    // 弹层（由 credits[] 驱动，含每份积分包进度条与到期时间）。
+    let mut windows: Vec<Value> = Vec::new();
+    if let Some(left) = available {
+        let used = total.map(|total| (total - left).max(0.0));
+        let mut main = json!({
+            "name": "积分",
+            "label": "积分",
+            "key": "points",
+            "unit": "积分",
+            "amount": used,
+            "used": used,
+            "remaining": left,
+            "display": match total {
+                Some(total) if total > 0.0 => format!("{} / {} 积分", api::format_points(left), api::format_points(total)),
+                _ => format!("{} 积分", api::format_points(left)),
+            },
+        });
+        if let Some(total) = total {
+            main["limit"] = json!(total);
+            main["total"] = json!(total);
+        }
+        windows.push(main);
     }
 
     let mut credit_packs: Vec<Value> = Vec::new();
@@ -377,6 +291,13 @@ pub fn query() -> Result<Value> {
         ("carryover", "结转积分"),
         ("migration", "迁移积分"),
     ] {
+        if key == "campaign" {
+            let pools = campaign_pool_packs(&purse);
+            if !pools.is_empty() {
+                credit_packs.extend(pools);
+                continue;
+            }
+        }
         if let Some(pack) = source_pack(&purse, key, label, &plan) {
             credit_packs.push(pack);
         }
