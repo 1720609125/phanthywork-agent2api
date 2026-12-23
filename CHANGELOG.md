@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.10
+
+- 采纳 PR #3：`sanitize.rs` 的多模式身份匹配器由首字节分桶改为扁平 AC/DFA 自动机（连续转移表、失败链终态合并、ASCII 大写列复用），无新增依赖，清洗输出与 0.1.9 逐字节一致。
+- WASM 燃料实测（wasmtime 36 完整对话链路）：3.43 MB 畸形闭合标签场景占初始窗口由 82.8% 降到 43.1%（2.97B → 1.54B）；3.46 MB 拟真长会话清洗阶段由 5.11 亿降到 3.66 亿；真实 5.18 MB 请求由报告者复测进一步降至约 5.25 亿。
+- 新增扁平 DFA 等价性与清洗行为单元测试；`tests/host.mjs`、`tests/e2e.mjs` 全量通过。
+
 ## 0.1.9
 
 - 客户端版本全量对齐 PhanthyWork 桌面端 2.56.2 / `phanthy-codeo 0.2.22`：注册版本、`task_quality.clientVersion`、sidecar `Bun/1.3.14` 与对话 UA `phanthy-codeo/0.2.22` 同步更新；`desktop-inference-v2` 十二段 canonical 与请求结构不变。
