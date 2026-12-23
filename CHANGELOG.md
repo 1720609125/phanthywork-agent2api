@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.7
+
+- 转发前新增注入提示词清洗：移除 `system` / `developer` 消息中的模型、厂商与第三方 Agent 身份声明，以及 `user` 角色宿主注入上下文块（`<system-reminder>` / AGENTS.md、`<environment_context>`、`<user_instructions>`、`<environment_details>`、`Instructions from:` 等）中的身份提醒。
+- 覆盖 `Claude Code`、`Codex`、`OpenCode`、`Cline`、`Roo Code`、`Windsurf`、`Cursor`、`Copilot`、`Aider`、`OpenHands`、`Kilo Code`、`Trae`、`Goose`、`DeepSeek Harness` 等第三方 Agent / 模型名，以及 `Current model:`、`当前使用模型：`、`你当前使用的模型是...`、`You are powered by ...` 等提醒句。
+- 保留注入块边界、项目规则、AGENTS.md 中的非身份内容与块外真实用户输入；普通用户消息里询问当前模型的句子不会被误删。
+- E2E 新增 system / user 注入块清洗与保留内容断言，全部通过。
+
 ## 0.1.6
 
 - 对话面切换到 PhanthyWork 新版内核 `phanthy-codeo 0.2.21` 协议：`POST /v1/messages`（去掉 `?beta=true`），UA 改为 `phanthy-codeo/0.2.21`，补齐 `x-phanthy-client-source` / `x-phanthy-product` / `x-phanthy-client` / `x-phanthy-project` / `x-phanthy-session` / `x-phanthy-request` / `x-phanthy-cli-device`。

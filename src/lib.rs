@@ -14,6 +14,7 @@ mod checkin;
 mod companion;
 mod device;
 mod login;
+mod sanitize;
 mod usage;
 mod util;
 

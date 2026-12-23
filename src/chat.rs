@@ -24,7 +24,7 @@ struct TurnSignal {
 }
 
 pub fn conversation(params: &Value) -> Result<Value> {
-    let body = params["body"].clone();
+    let mut body = params["body"].clone();
     if !body.is_object() {
         return Err(Error::http(400, "请求体不是有效的对话负载"));
     }
@@ -32,6 +32,9 @@ pub fn conversation(params: &Value) -> Result<Value> {
     if model.is_empty() {
         return Err(Error::http(400, "缺少 model"));
     }
+    // 宿主/第三方 Agent 会注入「You are Claude Code」「当前使用模型：…」等身份提醒；
+    // 与 Phanthy 官方模型不一致时容易被上游风控识别，发送前统一清洗。
+    crate::sanitize::sanitize_request_body(&mut body);
     let mut token = crate::account::ensure(false)?;
     let record = sdk::account()?;
     let original = record["secret"].clone();

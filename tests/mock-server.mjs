@@ -399,6 +399,18 @@ const server = http.createServer(async (req, res) => {
       const messageBlocks = Array.isArray(body.messages) && body.messages.length > 0 && body.messages.every((message) => Array.isArray(message.content));
       const cachedMessage = Array.isArray(body.messages) && body.messages.some((message) => Array.isArray(message.content) && message.content.some((block) => block?.cache_control?.type === "ephemeral"));
       const cachedSystem = Array.isArray(body.system) && body.system.length > 0 && body.system[body.system.length - 1]?.cache_control?.type === "ephemeral";
+      const systemText = Array.isArray(body.system)
+        ? body.system.map((block) => (typeof block === "string" ? block : block?.text || "")).join("\n")
+        : typeof body.system === "string"
+          ? body.system
+          : "";
+      const messageTexts = Array.isArray(body.messages)
+        ? body.messages.map((message) =>
+            Array.isArray(message.content)
+              ? message.content.map((block) => (typeof block === "string" ? block : block?.text || "")).join("")
+              : String(message.content || ""),
+          )
+        : [];
       const checks = {
         taskQualityPreflight: state.taskQualityPreflights >= state.chatCalls.length + 1,
         noBetaQuery: url.search === "",
@@ -471,6 +483,8 @@ const server = http.createServer(async (req, res) => {
         messageBlocks,
         cachedMessage,
         cachedSystem,
+        systemText,
+        messageTexts,
       });
       res.writeHead(200, {
         "content-type": "text/event-stream",

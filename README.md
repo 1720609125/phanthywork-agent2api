@@ -2,12 +2,12 @@
 
 把 `code.phanthy.com` 接进 [Agent2API](https://github.com/aimod-cc/Agent2API)。Rust → `wasm32-unknown-unknown`，单文件约 510 KB，纯 HTTP，不需要本机回环或 sidecar 进程。
 
-当前版本：**0.1.6**（`pack.json` / `Cargo.toml` 同步）。
+当前版本：**0.1.7**（`pack.json` / `Cargo.toml` 同步）。
 
 ## 安装
 
-1. 导入 `agent2api-wasm-phanthy-0.1.6-wasm32-unknown-unknown.zip`（Releases 发布后为同名资产），在 Agent2API「插件」里导入；
-2. 或本地构建后导入 `dist/agent2api-wasm-phanthy-0.1.6-wasm32-unknown-unknown.zip`。
+1. 导入 `agent2api-wasm-phanthy-0.1.7-wasm32-unknown-unknown.zip`（Releases 发布后为同名资产），在 Agent2API「插件」里导入；
+2. 或本地构建后导入 `dist/agent2api-wasm-phanthy-0.1.7-wasm32-unknown-unknown.zip`。
 
 包内结构：`pack.json`、`wasm.json`、`phanthy.wasm`、`assets/logo.png`、`README.md`、`LICENSE`。
 
@@ -125,6 +125,7 @@ canonical 拼错、body 二次序列化、请求画像串味或伴随事件对�
 ## 协议要点
 
 - 对话统一走 `POST /v1/messages` + `phanthy-codeo 0.2.21` 请求画像 + `x-phanthy-desktop-session` / `x-phanthy-proof-*`；证明用 `inferenceSk` 签 `desktop-inference-v2` 十二段 canonical（path `/v1/messages`，session 字段取 `x-claude-code-session-id` = `x-phanthy-session`）；
+- 转发前清洗宿主 / 第三方 Agent 注入提示词中的模型、厂商与当前模型身份提醒（`system` / `developer` 消息，以及 `<system-reminder>`、`<environment_context>`、`<user_instructions>`、`<environment_details>`、`Instructions from:` 等以 `user` 角色注入的上下文块）；保留注入块边界、项目规则与块外真实用户输入；
 - 数据面、注册/签到、伴随接口统一使用 sidecar `Bun/1.3.14`；设备注册版本 `2.56.1`，请求头只保留桌面端画像；
 - `installationId = "di_" + b64url(sha256(SPKI_DER[12:]))`，只由 identity 公钥派生；
 - 设备注册 canonical 与 `x-desktop-timestamp` / `x-desktop-nonce` 同源；
