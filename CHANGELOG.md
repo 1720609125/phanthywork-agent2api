@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.11
+
+- 修复 Anthropic → Chat 用量换算：`prompt_tokens` 改为 `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`（此前直接把不含缓存的 `input_tokens` 当全量，报表只看到未命中缓存的那几百 token）；`prompt_tokens_details.cached_tokens` 取 `cache_read_input_tokens`，不再被 clamp 成与 `prompt_tokens` 同值。
+- 影响：OpenCode 等客户端拿到的上下文用量、网关请求日志的缓存命中率与花费估算恢复为真实值（例：input 751 + cache_read 72320 → prompt 73071，cached 72320）。
+- mock / E2E 改为带缓存命中的 Anthropic usage 形态并新增断言，全部通过。
+
 ## 0.1.10
 
 - 采纳 PR #3：`sanitize.rs` 的多模式身份匹配器由首字节分桶改为扁平 AC/DFA 自动机（连续转移表、失败链终态合并、ASCII 大写列复用），无新增依赖，清洗输出与 0.1.9 逐字节一致。

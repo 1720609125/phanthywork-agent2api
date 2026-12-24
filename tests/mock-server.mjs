@@ -603,10 +603,12 @@ const server = http.createServer(async (req, res) => {
         "x-request-id": requestId,
       });
       const send = (type, payload) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...payload })}\n\n`);
-      send("message_start", { message: { model: responseModel, usage: { input_tokens: 21 } } });
+      // 贴近线上形态：message_start 的 input_tokens 是未命中缓存的部分占位，
+      // message_delta 才带真实的未命中（21）+ 缓存命中（100）两个读数。
+      send("message_start", { message: { model: responseModel, usage: { input_tokens: 100, cache_read_input_tokens: 0, output_tokens: 0 } } });
       send("content_block_delta", { index: 0, delta: { type: "text_delta", text: "你好" } });
       send("content_block_delta", { index: 0, delta: { type: "text_delta", text: "，世界" } });
-      send("message_delta", { delta: { stop_reason: "end_turn" }, usage: { output_tokens: 5 } });
+      send("message_delta", { delta: { stop_reason: "end_turn" }, usage: { input_tokens: 21, cache_read_input_tokens: 100, output_tokens: 5 } });
       send("message_stop", {});
       return res.end();
     }
