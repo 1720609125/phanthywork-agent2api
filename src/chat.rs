@@ -716,12 +716,7 @@ impl Parser {
                 }
                 let usage = &value["message"]["usage"];
                 if usage.is_object() {
-                    emitter.usage = usage_frame(
-                        usage,
-                        &["input_tokens"],
-                        &["output_tokens"],
-                        &["cache_read_input_tokens"],
-                    );
+                    emitter.usage = anthropic_usage_frame(usage);
                 }
                 Ok(())
             }
@@ -767,12 +762,7 @@ impl Parser {
                 if value["usage"].is_object() {
                     emitter.usage = merge_usage(
                         &emitter.usage,
-                        usage_frame(
-                            &value["usage"],
-                            &["input_tokens"],
-                            &["output_tokens"],
-                            &["cache_read_input_tokens"],
-                        ),
+                        anthropic_usage_frame(&value["usage"]),
                     );
                 }
                 Ok(())
@@ -890,6 +880,23 @@ fn usage_frame(usage: &Value, input: &[&str], output: &[&str], cached: &[&str]) 
     })
 }
 
+/// Anthropic 口径：`input_tokens` **不含**缓存读写，真实上下文 = input + cache_read + cache_creation。
+/// 直接当 prompt_tokens 会让报表只看到「未命中」的几百 token，且 cached_tokens 被 clamp 成同值。
+fn anthropic_usage_frame(usage: &Value) -> Value {
+    let input = pick_num(usage, &["input_tokens"]).unwrap_or(0.0).max(0.0) as i64;
+    let cache_read = pick_num(usage, &["cache_read_input_tokens"]).unwrap_or(0.0).max(0.0) as i64;
+    let cache_creation = pick_num(usage, &["cache_creation_input_tokens"]).unwrap_or(0.0).max(0.0) as i64;
+    let completion = pick_num(usage, &["output_tokens"]).unwrap_or(0.0).max(0.0) as i64;
+    let prompt = input.saturating_add(cache_read).saturating_add(cache_creation);
+    let cached_tokens = cache_read.clamp(0, prompt);
+    json!({
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": prompt.saturating_add(completion),
+        "prompt_tokens_details": { "cached_tokens": cached_tokens }
+    })
+}
+
 /// Anthropic 把输入 tokens 放在 message_start、输出放在 message_delta；
 /// 后者不能覆盖前者，否则 usage 只剩补全数。
 fn merge_usage(old: &Value, new: Value) -> Value {
@@ -912,4 +919,51 @@ fn merge_usage(old: &Value, new: Value) -> Value {
         "total_tokens": prompt + completion,
         "prompt_tokens_details": { "cached_tokens": cached }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anthropic_usage_sums_cache_into_prompt() {
+        // 线上实测（c066ab53）：message_delta 里 input=751 是未命中部分，
+        // cache_read=72320 是命中部分，真实上下文 73071。
+        let frame = anthropic_usage_frame(&json!({
+            "input_tokens": 751,
+            "cache_read_input_tokens": 72320,
+            "cache_creation_input_tokens": 0,
+            "output_tokens": 531,
+        }));
+        assert_eq!(frame["prompt_tokens"], json!(73071));
+        assert_eq!(frame["completion_tokens"], json!(531));
+        assert_eq!(frame["total_tokens"], json!(73602));
+        assert_eq!(frame["prompt_tokens_details"]["cached_tokens"], json!(72320));
+    }
+
+    #[test]
+    fn anthropic_usage_includes_cache_creation() {
+        let frame = anthropic_usage_frame(&json!({
+            "input_tokens": 10,
+            "cache_read_input_tokens": 200,
+            "cache_creation_input_tokens": 50,
+            "output_tokens": 7,
+        }));
+        assert_eq!(frame["prompt_tokens"], json!(260));
+        assert_eq!(frame["prompt_tokens_details"]["cached_tokens"], json!(200));
+    }
+
+    #[test]
+    fn merge_keeps_delta_prompt_and_cached() {
+        let start = anthropic_usage_frame(&json!({
+            "input_tokens": 79478, "cache_read_input_tokens": 0, "output_tokens": 0,
+        }));
+        let delta = anthropic_usage_frame(&json!({
+            "input_tokens": 751, "cache_read_input_tokens": 72320, "output_tokens": 531,
+        }));
+        let merged = merge_usage(&start, delta);
+        assert_eq!(merged["prompt_tokens"], json!(73071));
+        assert_eq!(merged["completion_tokens"], json!(531));
+        assert_eq!(merged["prompt_tokens_details"]["cached_tokens"], json!(72320));
+    }
 }

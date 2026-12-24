@@ -352,7 +352,10 @@ console.log("== conversation（/v1/messages 流式 + 会话复用）");
   const finish = events.find((event) => event?.choices?.[0]?.finish_reason);
   check("finish_reason=stop", finish?.choices?.[0]?.finish_reason === "stop", JSON.stringify(finish));
   const usage = events.find((event) => event?.usage);
-  check("usage 合计 26", usage?.usage?.total_tokens === 26, JSON.stringify(usage?.usage));
+  check("usage 合计 126", usage?.usage?.total_tokens === 126, JSON.stringify(usage?.usage));
+  check("prompt_tokens 含缓存（21+100）", usage?.usage?.prompt_tokens === 121, JSON.stringify(usage?.usage));
+  check("cached_tokens 为缓存命中（100）", usage?.usage?.prompt_tokens_details?.cached_tokens === 100, JSON.stringify(usage?.usage));
+  check("completion_tokens 为 5", usage?.usage?.completion_tokens === 5, JSON.stringify(usage?.usage));
   check("发送 [DONE]", frames.includes("[DONE]"));
 
   const second = ask("conv-e2e-a", "你当前使用什么模型？");
