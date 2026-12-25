@@ -1,13 +1,13 @@
 # PhanthyWork · Agent2API 插件
 
-把 `code.phanthy.com` 接进 [Agent2API](https://github.com/aimod-cc/Agent2API)。Rust → `wasm32-unknown-unknown`，单文件约 585 KB，纯 HTTP，不需要本机回环或 sidecar 进程。
+把 `code.phanthy.com` 接进 [Agent2API](https://github.com/aimod-cc/Agent2API)。Rust → `wasm32-unknown-unknown`，单文件约 607 KB，纯 HTTP，不需要本机回环或 sidecar 进程。
 
-当前版本：**0.1.10**（`pack.json` / `Cargo.toml` 同步）。
+当前版本：**0.1.11**（`pack.json` / `Cargo.toml` 同步）。
 
 ## 安装
 
-1. 导入 `agent2api-wasm-phanthy-0.1.10-wasm32-unknown-unknown.zip`（Releases 发布后为同名资产），在 Agent2API「插件」里导入；
-2. 或本地构建后导入 `dist/agent2api-wasm-phanthy-0.1.10-wasm32-unknown-unknown.zip`。
+1. 导入 `agent2api-wasm-phanthy-0.1.11-wasm32-unknown-unknown.zip`（Releases 发布后为同名资产），在 Agent2API「插件」里导入；
+2. 或本地构建后导入 `dist/agent2api-wasm-phanthy-0.1.11-wasm32-unknown-unknown.zip`。
 
 包内结构：`pack.json`、`wasm.json`、`phanthy.wasm`、`assets/logo.png`、`README.md`、`LICENSE`。
 
@@ -27,7 +27,7 @@ https://gitee.com/agentmax/agent2api-plugin-source/raw/master/catalog.json
 |---|---|
 | 网页登录 | 官方授权页 + PKCE（S256），把**地址栏整条回跳网址**粘回来即可；不声明 `login.managed` / `login.loopback`，云端网关、远程面板同样可用；表单可选客户端画像（默认 `macos-arm64`） |
 | 手动凭据 | 粘贴 `refresh_token` 或整个 `credentials.json` 内容；同样可选客户端画像 |
-| 对话 | 纯 PhanthyWork 2.56.2 桌面端 + 新版内核 `phanthy-codeo 0.2.22`：`POST /v1/messages`，AI SDK Anthropic 请求头/请求体 + `desktop-inference-v2` 证明；401 刷新一次；同一会话复用 `x-phanthy-session` / `x-claude-code-session-id`（`ses_` + 26 base62，24h TTL），新会话换新；会话绑定账号/设备/画像 |
+| 对话 | 纯 PhanthyWork 2.56.2 桌面端 + 新版内核 `phanthy-codeo 0.2.22`：`POST /v1/messages`，AI SDK Anthropic 请求头/请求体 + `desktop-inference-v2` 证明；所有宿主的 `system` 统一替换为官方 `phanthy-codeo` 模板（动态模型/环境/日期，单 block + ephemeral 缓存）；401 刷新一次；同一会话复用 `x-phanthy-session` / `x-claude-code-session-id`（`ses_` + 26 base62，24h TTL），新会话换新；会话绑定账号/设备/画像 |
 | 伴随上报 | 对话前预检 `task_quality`（空 events 心跳，HTTP 2xx + `schemaVersion:1` + `acknowledged` 才放行）；对话结束后 best-effort 上报：`/api/oauth/usage/requests`（真实响应头 `request-id`）、`/api/phanthy_code/task_quality`（`submitted` / `request_observed`（真实 requestId 与模型）/ `execution_completed`）、`/api/phanthy_code/response_feedback` |
 | 模型目录 | `GET /api/phanthy_code/models`，`phanthy/` 前缀原样保留；刷新时声明 `refresh_uses_account: true`，由宿主授予维护账号上下文 |
 | 额度 | 只读钱包积分：按 `availablePoints - reservedPoints` 计算可用余额（体验版钱包为 0 时回退到 `sourceSummaries` / `availableBySource` 套餐积分），输出宿主认识的 `available` / `totalLeft` / `planLeft` / `bonusLeft`、单条积分胶囊 `windows[]`、逐份积分明细 `credits[]`（含 `expireAt`）和 `quotaSources[]` |
@@ -109,8 +109,8 @@ https://code.phanthy.com/oauth/code/success?code=...&state=login_...
 ```powershell
 cargo build --target wasm32-unknown-unknown --release
 pwsh -File build.ps1 -Package
-# dist/agent2api-wasm-phanthy-0.1.10.zip
-# dist/agent2api-wasm-phanthy-0.1.10-wasm32-unknown-unknown.zip（社区收录命名）
+# dist/agent2api-wasm-phanthy-0.1.11.zip
+# dist/agent2api-wasm-phanthy-0.1.11-wasm32-unknown-unknown.zip（社区收录命名）
 # dist/...zip.sha256
 ```
 
@@ -136,7 +136,8 @@ canonical 拼错、body 二次序列化、请求画像串味或伴随事件对�
 ## 协议要点
 
 - 对话统一走 `POST /v1/messages` + `phanthy-codeo 0.2.22` 请求画像 + `x-phanthy-desktop-session` / `x-phanthy-proof-*`；证明用 `inferenceSk` 签 `desktop-inference-v2` 十二段 canonical（path `/v1/messages`，session 字段取 `x-claude-code-session-id` = `x-phanthy-session`）；
-- 转发前清洗宿主 / 第三方 Agent 注入提示词中的模型、厂商与当前模型身份提醒（`system` / `developer` 消息，以及 `<system-reminder>`、`<environment_context>`、`<user_instructions>`、`<environment_details>`、`Instructions from:` 等以 `user` 角色注入的上下文块）；保留注入块边界、项目规则与块外真实用户输入；清洗位于 `task_quality` 预检与 `/v1/messages` 之前，大文本单遍扫描避免插件资源上限；
+- 所有宿主的 `system` 在转发前统一替换为官方 `phanthy-codeo` 模板（单 block，动态填充模型名/模型 ID、工作目录、git 状态、Platform、日期）；支持从 `Working directory` / `Primary working directory` / `cwd` / `<cwd>`、`Platform` / `OS` / `<platform>`、`Today's date ...` 等环境上下文读取，缺失时回落默认值；宿主原有 system 与 ZCode 身份不再进入上游；
+- 消息层继续清洗宿主 / 第三方 Agent 注入提示词中的模型、厂商与当前模型身份提醒（`system` / `developer` 消息，以及 `<system-reminder>`、`<environment_context>`、`<user_instructions>`、`<environment_details>`、`Instructions from:` 等以 `user` 角色注入的上下文块）；保留注入块边界、项目规则与块外真实用户输入；清洗位于 `task_quality` 预检与 `/v1/messages` 之前，大文本单遍扫描避免插件资源上限；
 - 数据面、注册/签到、伴随接口统一使用 sidecar `Bun/1.3.14`；设备注册版本 `2.56.2`，请求头只保留桌面端画像；
 - `installationId = "di_" + b64url(sha256(SPKI_DER[12:]))`，只由 identity 公钥派生；切换画像保留同一 installationId 与三把设备密钥；
 - 设备注册 canonical 与 `x-desktop-timestamp` / `x-desktop-nonce` 同源；注册幂等键带 `platform-arch`，同设备切换平台可触发重新注册；
@@ -149,7 +150,8 @@ canonical 拼错、body 二次序列化、请求画像串味或伴随事件对�
 - 插件没有常驻进程：对话前发送一次 `task_quality` 空 batch 作为准入门槛，不做桌面端 30 秒轮询；`rewards` 仅在查询额度时读取，不做 5 秒轮询；启动埋点 `product_events` 未模拟；
 - 409 是账号级终态，需在官方桌面端解绑，插件不绕过；
 - 上游没有按模型的额度，限制器条件只能落到账号级；
-- 非官方客户端：把个人订阅额度转成对外 API 可能违反服务条款，存在风控与封禁风险，请勿用于重要账号。
+- 非官方客户端：把个人订阅额度转成对外 API 可能违反服务条款，存在风控与封禁风险，请勿用于重要账号；
+- 0.1.11 仅统一 `system` 层；`tools` 仍保留各宿主原生工具名/schema，ZCode 消息层的 `.zcode` 路径与宿主注入模板清理留待后续版本；
 
 ## Agent2API 社区收录
 

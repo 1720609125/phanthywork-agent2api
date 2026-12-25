@@ -16,6 +16,7 @@ mod checkin;
 mod companion;
 mod device;
 mod login;
+mod official;
 mod profile;
 mod sanitize;
 mod usage;

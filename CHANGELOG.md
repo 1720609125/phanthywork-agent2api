@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.11
+
+- 所有宿主对话请求的 `system` 统一替换为官方 `phanthy-codeo 0.2.22` system 模板（取自官方抓包，单个 block，由 `normalize_system` 补 `cache_control: {"type":"ephemeral"}`）；Claude Code、Codex、DeepSeek Harness、ZCode 等宿主原有的 `system` 和身份提示不再进入上游。
+- 模板动态填充模型名/模型 ID、工作目录、是否 git 仓库、Platform、Today's date；环境信息支持 `Primary working directory` / `Working directory` / `Current working directory` / `cwd` / `<cwd>`、`Is a git repository` / `Is directory a git repository`、`Platform` / `OS` / `<platform>`、`Today's date ...` / `Current date:` 等格式，缺失时回落到 `/`、`no`、运行平台与北京时间日期。
+- 新增 `src/official.rs` 与 `src/official_system.txt`；模板渲染结果与官方抓包逐字节一致（9448 字符、SHA-256 一致）。
+- 环境解析增加中文等非 ASCII 行安全保护，避免按字节切分 panic；补充 Claude Code / Codex 风格环境、中文输入、模板注入单测，以及全宿主 system 模板与 ZCode 环境字段 E2E 断言。
+- 说明：本版仅统一 `system` 层；`tools` 名称/schema 映射与 ZCode 消息层 `.zcode` 路径/注入模板清理留待后续版本。
+
 ## 0.1.10
 
 - 采纳 PR #3：`sanitize.rs` 的多模式身份匹配器由首字节分桶改为扁平 AC/DFA 自动机（连续转移表、失败链终态合并、ASCII 大写列复用），无新增依赖，清洗输出与 0.1.9 逐字节一致。
