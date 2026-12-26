@@ -7,7 +7,7 @@ import net from "node:net";
 import { spawn, execFileSync } from "node:child_process";
 
 const WASM = process.argv[2] || "target/wasm32-unknown-unknown/release/agent2api_wasm_phanthy.wasm";
-const PORT = 8899;
+const PORT = Number(process.env.A2A_E2E_PORT || 8899);
 const BASE = `http://127.0.0.1:${PORT}`;
 
 const mock = spawn(process.execPath, ["tests/mock-server.mjs", String(PORT)], { stdio: ["ignore", "pipe", "inherit"] });
@@ -305,15 +305,16 @@ console.log("== auth.methods");
 {
   const reply = host.call("admin.action", { action: "auth.methods", payload: { locale: "zh-CN" } });
   const methods = reply.result?.methods || [];
-  check("只保留两种登录方式", methods.length === 2, JSON.stringify(methods.map((method) => method.label)));
+  check("保留网页、凭据与手机号三种登录方式", methods.length === 3, JSON.stringify(methods.map((method) => method.label)));
   check("没有凭据文件登录入口", !methods.some((method) => method.file), JSON.stringify(methods));
   check("网页登录在前", methods[0]?.type === "oauth", JSON.stringify(methods[0]));
   check("手动凭据在后", methods[1]?.type === "api" && methods[1]?.prompts?.[0]?.key === "refreshToken", JSON.stringify(methods[1]));
+  check("手机号验证码登录在第三位", methods[2]?.type === "sms" && methods[2]?.sms?.phoneMinLength === 11 && methods[2]?.sms?.codeMinLength === 6, JSON.stringify(methods[2]));
   const profilePrompt = (method) => (method?.prompts || []).find((prompt) => prompt.key === "clientProfile");
-  check("两种登录都有客户端画像下拉且默认 macOS Apple Silicon", methods.every((method) => {
+  check("网页与凭据登录都有客户端画像下拉且默认 macOS Apple Silicon", methods.slice(0, 2).every((method) => {
     const prompt = profilePrompt(method);
     return prompt?.type === "select" && prompt.default === "macos-arm64" && prompt.options?.some((item) => item.value === "macos-arm64") && prompt.options?.some((item) => item.value === "macos-x64") && prompt.options?.some((item) => item.value === "windows-x64");
-  }), JSON.stringify(methods.map((method) => profilePrompt(method))));
+  }), JSON.stringify(methods.slice(0, 2).map((method) => profilePrompt(method))));
 }
 
 console.log("== conversation（/v1/messages 流式 + 会话复用）");

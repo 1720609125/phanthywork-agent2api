@@ -136,6 +136,7 @@ pub fn poll(params: &Value) -> Result<Value> {
 }
 
 pub fn cancel() -> Result<Value> {
+    crate::sms::cancel();
     let snapshot = snapshot()?;
     if !snapshot.value.is_null() {
         let _ = sdk::state::compare_exchange(
@@ -199,32 +200,12 @@ pub fn finish_with_code_profile(
         .filter(|text| !text.trim().is_empty())
         .or_else(|| (!snapshot_profile.trim().is_empty()).then_some(snapshot_profile))
         .unwrap_or(crate::profile::DEFAULT_PROFILE);
-    let client_profile = crate::profile::parse(client_profile)?.id;
-    let device = {
-        let mut device = json!({});
-        device::ensure_device_with_profile(&mut device, Some(client_profile))?;
-        device::ensure_keys(&mut device)?;
-        device
-    };
-    let mut secret = exchange_code(code, &verifier, &device)?;
-    if let Ok(profile) = api::profile(&secret, secret["accessToken"].as_str().unwrap_or("")) {
-        account::apply_profile(&mut secret, &profile);
-    }
-    let mut public = account::view(&secret);
     let label = if !name.trim().is_empty() {
         name.trim().to_string()
     } else {
         flow_name
     };
-    if !label.is_empty() {
-        public["name"] = json!(label);
-    }
-    let result = json!({
-        "identity": account::identity(&secret)?,
-        "public": public,
-        "secret": secret,
-        "desktop": false
-    });
+    let result = account_from_code(code, &verifier, &label, Some(client_profile))?;
     let _ = sdk::state::compare_exchange(
         sdk::state::Scope::Login,
         KEY,
@@ -234,6 +215,41 @@ pub fn finish_with_code_profile(
         1000,
     );
     Ok(sdk::login::done(result))
+}
+
+/// 使用授权码 + PKCE verifier 换票并返回标准化的账号对象（不包 `login.done`）。
+/// 网页粘贴登录与手机号验证码登录共用，调用方负责保存/结束各自流程状态。
+pub fn account_from_code(
+    code: &str,
+    verifier: &str,
+    name: &str,
+    profile_override: Option<&str>,
+) -> Result<Value> {
+    let client_profile = profile_override
+        .filter(|text| !text.trim().is_empty())
+        .unwrap_or(crate::profile::DEFAULT_PROFILE);
+    let client_profile = crate::profile::parse(client_profile)?.id;
+    let device = {
+        let mut device = json!({});
+        device::ensure_device_with_profile(&mut device, Some(client_profile))?;
+        device::ensure_keys(&mut device)?;
+        device
+    };
+    let mut secret = exchange_code(code, verifier, &device)?;
+    secret["baseUrl"] = json!(BASE);
+    if let Ok(profile) = api::profile(&secret, secret["accessToken"].as_str().unwrap_or("")) {
+        account::apply_profile(&mut secret, &profile);
+    }
+    let mut public = account::view(&secret);
+    if !name.trim().is_empty() {
+        public["name"] = json!(name.trim());
+    }
+    Ok(json!({
+        "identity": account::identity(&secret)?,
+        "public": public,
+        "secret": secret,
+        "desktop": false
+    }))
 }
 
 fn exchange_code(code: &str, verifier: &str, device: &Value) -> Result<Value> {

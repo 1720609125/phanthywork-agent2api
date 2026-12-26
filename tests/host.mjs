@@ -123,6 +123,7 @@ console.log("== init / metadata");
   check("支持签到", meta?.capabilities?.checkin === true);
   check("支持网页登录", meta?.capabilities?.web_login === true);
   check("登录方式含 browser", meta?.login_methods?.some((m) => m.kind === "browser"));
+  check("登录方式含 sms", meta?.login_methods?.some((m) => m.kind === "sms"));
 }
 
 console.log("== auth.methods");
@@ -130,9 +131,10 @@ console.log("== auth.methods");
   const host = new Host();
   const reply = host.call("admin.action", { action: "auth.methods", provider: "phanthy", payload: { locale: "zh-CN" } });
   const methods = reply.result?.methods ?? [];
-  check("两种登录方式", methods.length === 2, String(methods.length));
+  check("三种登录方式", methods.length === 3, String(methods.length));
   check("默认粘贴完整回调地址", methods[0]?.callbackInput === "url");
   check("不声明托管回环", methods[0]?.loopbackTargets?.length === 0 && methods[0]?.captureCallback === false);
+  check("含手机号验证码登录", methods[2]?.type === "sms" && methods[2]?.sms?.phoneMinLength === 11);
 }
 
 console.log("== login.start");

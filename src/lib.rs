@@ -19,6 +19,7 @@ mod login;
 mod official;
 mod profile;
 mod sanitize;
+mod sms;
 mod usage;
 mod util;
 
@@ -48,6 +49,9 @@ fn metadata() -> Value {
             "label": "粘贴 refresh_token / credentials.json",
             "placeholder": "refresh_token，或整个 credentials.json 内容",
             "extra_fields": []
+        }, {
+            "kind": "sms",
+            "hint": "手机号 + 短信验证码登录：需先在打开的官方登录页完成腾讯滑块并获取验证码，再回插件输入验证码自动完成登录。"
         }],
         "account_features": { "identifier": ["id"], "long_lived": true, "usage": true, "credit_detail": true, "credit_expiry": true },
         "checkin": {
@@ -72,6 +76,8 @@ fn handle(method: &str, params: Value) -> Result<Value> {
         "admin.action" if params["action"] == "auth.methods" => Ok(account::methods(
             params["payload"]["locale"].as_str().unwrap_or("zh-CN"),
         )),
+        "admin.action" if params["action"] == "login.sms.send" => sms::send(&params),
+        "admin.action" if params["action"] == "login.sms.verify" => sms::verify(&params),
         "admin.action" if params["action"] == "quota.sources" => Ok(json!([])),
         "admin.action"
             if params["action"] == "profile.list" || params["action"] == "clientProfile.list" =>

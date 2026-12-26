@@ -11,6 +11,7 @@
     "protocol.convert.v1",
     "login.forms.v1",
     "login.callback.v1",
+    "login.sms.v1",
     "random.v1",
     "runtime.platform.v1",
     "runtime.architecture.v1",

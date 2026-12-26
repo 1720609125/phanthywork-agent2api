@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.12
+
+- 新增 `login.sms.v1` 手机号验证码登录方式（`methodIndex: 2`，仅 +86 中国大陆 11 位手机号、6 位验证码，默认 `macos-arm64` 画像），`metadata.login_methods` 与 `auth.methods` 同步声明。
+- 官网发短信强制要求腾讯滑块，而宿主短信 UI 仅内置 Geetest / Alicom4 / Aliyun；实现采用动态 `external` 挑战跳转官方登录页 `https://code.phanthy.com/login` 完成滑块与获取验证码，用户回到插件再点一次“获取验证码”后进入 `await_code`，提交验证码后自动执行：
+  1. 解析官网最新登录页 SSR 表单中的 Next.js Server Action 标识与 `$ACTION_KEY`，动态构造 multipart 请求提交 `phoneLoginAction`（不再硬编码 action ID / hash）；
+  2. 收集官网 `Set-Cookie`（`phanthy_vid` / `phanthy_vsid` / `phanthy_session` 等）获取网页登录会话；
+  3. 以该会话调用 `/oauth/authorize`（PKCE S256，跟随同源相对跳转），提取 `code` 与 `state` 校验；
+  4. 复用 OAuth `authorization_code` 换票与资料拉取逻辑，返回标准化的账号对象，交由宿主持久化；登录成功后清理短信状态。
+- 官网返回 `{"error":"验证码无效或已过期。"}` 等错误时原样返回宿主并恢复 `await_code`（保留尝试次数，可继续重试）；重发验证码会重新进入外部滑块挑战；手机号变化或流程过期自动开启新流程。
+- 真实官网实测手机号错误验证码路径已通过（解析当前登录页并收到官网 `400 验证码无效或已过期。`）；本地 mock 端到端覆盖 `send` 外部挑战、二次获取、错误验证码恢复、正确验证码自动换票入账、重发与状态清理；`host.mjs` / `sms.mjs` / `e2e.mjs` 全量通过。
+
 ## 0.1.11
 
 - 所有宿主对话请求的 `system` 统一替换为官方 `phanthy-codeo 0.2.22` system 模板（取自官方抓包，单个 block，由 `normalize_system` 补 `cache_control: {"type":"ephemeral"}`）；Claude Code、Codex、DeepSeek Harness、ZCode 等宿主原有的 `system` 和身份提示不再进入上游。
